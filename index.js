@@ -173,6 +173,29 @@ function messageText(message) {
   return parts.join('\n').trim()
 }
 
+/**
+ * Classify a message event for background use.
+ *
+ * User-role events are not all conversation: the Host also injects runtime
+ * context, skill catalogs and time snapshots as user messages. Those carry
+ * `source.kind` other than `user` and must stay out of the transcript — they
+ * are instructions for the main Agent, not things the user said, and their
+ * bulk only confuses a side question. Compaction checkpoints are the one
+ * injected kind that is part of the conversation.
+ */
+function conversationMessage(event) {
+  if (event?.type !== 'user/message' && event?.type !== 'assistant/message') return undefined
+  const message = eventMessage(event)
+  if (!message) return undefined
+  const kind = message?.source?.kind
+  if (event.type === 'user/message') {
+    const checkpoint = kind === 'compaction-checkpoint' || kind === 'compact-checkpoint'
+    if (!checkpoint && kind !== undefined && kind !== 'user') return undefined
+    return { message, checkpoint }
+  }
+  return { message, checkpoint: false }
+}
+
 /** Read a Session's own events, live first, durable log second. */
 async function sessionEvents(ctx, sessionId) {
   const live = ctx.get('sessions')?.get(sessionId)
@@ -245,13 +268,13 @@ function surfaceTranscript(session, events, options = {}) {
   )
   const rows = []
   for (const event of visible) {
-    if (event.type !== 'user/message' && event.type !== 'assistant/message') continue
-    const message = eventMessage(event)
-    const isCheckpoint = message?.source?.kind === 'compaction-checkpoint' || message?.source?.kind === 'compact-checkpoint'
+    const classified = conversationMessage(event)
+    if (!classified) continue
+    const { message, checkpoint } = classified
     const text = plainText(messageText(message))
     if (text === '') continue
     const body = text.length > perMessage ? `${text.slice(0, perMessage)}…（已截断）` : text
-    rows.push(isCheckpoint ? `【主对话压缩摘要】\n${body}` : `【${event.type === 'user/message' ? '用户' : '助手'}】${body}`)
+    rows.push(checkpoint ? `【主对话压缩摘要】\n${body}` : `【${event.type === 'user/message' ? '用户' : '助手'}】${body}`)
   }
   let digest = rows.join('\n\n')
   // A delta that starts mid-turn (its question opened before the previous ask)
@@ -282,10 +305,12 @@ function quoteContext(events, quote) {
   if (needle.length < 4) return ''
   const messages = []
   for (const event of events) {
-    if (event?.type !== 'user/message' && event?.type !== 'assistant/message') continue
-    const text = plainText(messageText(eventMessage(event)))
+    const classified = conversationMessage(event)
+    if (!classified) continue
+    const { message, checkpoint } = classified
+    const text = plainText(messageText(message))
     if (text === '') continue
-    messages.push({ role: event.type === 'user/message' ? '用户' : '助手', text })
+    messages.push({ role: checkpoint ? '主对话压缩摘要' : event.type === 'user/message' ? '用户' : '助手', text })
   }
   const hit = messages.findIndex((row) => squeeze(row.text).includes(needle))
   if (hit < 0) return ''
@@ -297,7 +322,7 @@ function quoteContext(events, quote) {
   const perRow = 20000
   const total = 100000
   const rows = picked.map((row, index) => {
-    const marker = start + index === hit ? '（被引用）' : ''
+    const marker = start + index === hit ? '（含被引用的文字）' : ''
     const body = row.text.length > perRow ? `${row.text.slice(0, perRow)}…（已截断）` : row.text
     return `【${row.role}${marker}】${body}`
   })
@@ -660,15 +685,25 @@ export function apply(ctx) {
               sessionId: scratchId,
               meta: { ...baseMeta, agentPreset: presetId },
               setup: (agentCtx) => {
-                // Global tools (memory, todo, skills, MCP servers, …) are dead weight
-                // for a one-line side question: hide every one of them, then give the
-                // panel the single tool it needs.
+                // Keep only the inherited `read` (immediately shadowed by the
+                // panel's own read tool below). An ALLOW list is essential here:
+                // MCP servers register their tools after this Agent is created,
+                // and a deny list snapshotted now would miss them — the model
+                // would then wander off calling FreeCAD/computer-use tools
+                // instead of answering. An allow list also removes tools that
+                // appear later.
                 try {
-                  const schemas = typeof agentCtx.tools?.schemas === 'function' ? agentCtx.tools.schemas() : []
-                  const names = schemas.map((schema) => schema?.name).filter((toolName) => typeof toolName === 'string' && toolName !== '')
-                  if (names.length > 0) agentCtx.tools.restrict({ deny: names })
+                  agentCtx.tools.restrict({ allow: ['read'] })
                 } catch {
-                  // a refused restriction costs tokens, never the panel
+                  // A preset without an inherited `read` (or an older Host):
+                  // fall back to denying the tools visible right now.
+                  try {
+                    const schemas = typeof agentCtx.tools?.schemas === 'function' ? agentCtx.tools.schemas() : []
+                    const names = schemas.map((schema) => schema?.name).filter((toolName) => typeof toolName === 'string' && toolName !== '')
+                    if (names.length > 0) agentCtx.tools.restrict({ deny: names })
+                  } catch {
+                    // a refused restriction costs tokens, never the panel
+                  }
                 }
                 try {
                   agentCtx.tools.register(scratchReadTool(cwd))
@@ -690,6 +725,15 @@ export function apply(ctx) {
             }
             try {
               const handle = await agents.create(createOptions)
+              // Re-assert the allow list once the Agent is live, when every
+              // inherited tool (including the MCP servers' tools) is known to
+              // the scope. This is the restriction that actually keeps the
+              // panel to its own `read`.
+              try {
+                handle.agent.ctx.tools.restrict({ allow: ['read'] })
+              } catch {
+                // the setup-time restriction stays in effect
+              }
               scratches.set(scratchId, { handle, turns: 0, onFrame: null, syncedThrough: 0, createdAt: Date.now() })
               await addScratchId(harnessHome(), scratchId)
               json(res, 200, { ok: true, scratchId, preset: presetId })
@@ -730,7 +774,7 @@ export function apply(ctx) {
               const digest = surfaceTranscript(parentAgent?.session, events, { perMessage: 4000, total: 100000 })
               if (digest !== '') {
                 parts.push(
-                  `【主对话记录】以下是这次提问之前的对话内容，只作背景参考：不要接着完成其中的任务、不要模仿其中的工具调用，只回答最后那个问题。\n\n${digest}`,
+                  `【主对话记录】以下是这次提问之前的对话内容，只作背景参考：不要接着完成其中的任务、不要模仿其中的工具调用，不要为了寻找背景去翻文件或会话日志；只回答最后那个问题。如果问题里附了「用户选中的文字」，问题针对的就是那段文字。\n\n${digest}`,
                 )
               }
             } else {
@@ -748,13 +792,13 @@ export function apply(ctx) {
               // away (or from before this snapshot), so on its own it would arrive
               // without the turns it belongs to.
               const around = quoteContext(events, quote)
-              if (around !== '') parts.push(`【引用所在的上下文】\n${around}`)
-              // When the surrounding turns already show the passage itself, printing it
-              // again reads as two quotes; the marked row above is the quote.
               const quoted = quote.trim()
-              if (quoted !== '' && !around.includes(quoted)) {
-                parts.push(`【用户在主对话中选中的文字${quoteSource === '' ? '' : `（${quoteSource}）`}】\n「${quoted}」`)
-              }
+              if (around !== '') parts.push(`【引用文字所在的消息（整条消息，仅作上下文）】\n${around}`)
+              // Always print the selected passage itself. The surrounding messages
+              // often contain it, but a long message gives no clue *which* part was
+              // selected — a model that has to guess may go hunting through files or
+              // session logs instead of answering the question.
+              parts.push(`【用户在主对话中选中的文字${quoteSource === '' ? '' : `（${quoteSource}）`}】\n「${quoted}」`)
             }
             parts.push(entry.turns === 0 ? `【追问】\n${question}` : question)
             const text = parts.join('\n\n')
