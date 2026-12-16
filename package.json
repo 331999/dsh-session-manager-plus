@@ -13,11 +13,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/335555/dsh-session-manager-plus.git"
+    "url": "git+https://github.com/331999/dsh-session-manager-plus.git"
   },
-  "homepage": "https://github.com/335555/dsh-session-manager-plus",
+  "homepage": "https://github.com/331999/dsh-session-manager-plus",
   "bugs": {
-    "url": "https://github.com/335555/dsh-session-manager-plus/issues"
+    "url": "https://github.com/331999/dsh-session-manager-plus/issues"
   },
   "keywords": [
     "dsh-plugin",

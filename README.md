@@ -4,20 +4,20 @@
 
 DeepSeek Harness（DSH）Web 界面的插件。装上之后，会话里多出四个能力：**就地改历史提问**、**划选即引用 / 引用追问**、**用完即删的旁路追问面板**、**彻底删除会话**。
 
-当前目录是 **1.1.0 修复版**，基于上游 `335555/dsh-session-manager-plus` 的 `fb79663` 提交适配 **DSH 0.3.0-rc.2 / Web profile**。本机通过 `plugin_manager` 以本地目录方式安装；改动尚未推送到 GitHub。
+本仓库是 **1.1.0 独立维护版（fork）**：[`331999/dsh-session-manager-plus`](https://github.com/331999/dsh-session-manager-plus)。它基于上游 [`335555/dsh-session-manager-plus`](https://github.com/335555/dsh-session-manager-plus) 的 `fb79663` 提交，适配并验证于 **DSH 0.3.0-rc.2 / Web profile**。独立版与上游分开维护，不承诺跟随上游发布。
 
 ---
 
 ## 装
 
-本机已安装版指向这个修复目录：
+从 GitHub 安装这个独立维护版：
 
 ```bash
-dsh plugin --profile web add link:D:/vscode/dsh-session-manager-plus
+dsh plugin --profile web add github:331999/dsh-session-manager-plus
 ```
 
-然后重开 `dsh web`（客户端代码要重新加载）。
-上游原版仍可用 `dsh plugin --profile web add github:335555/dsh-session-manager-plus` 安装，但不包含本目录里的 1.1.0 修复。
+然后重开 `dsh web`（客户端代码要重新加载）。本机开发/调试也可以改用本地链接：`dsh plugin --profile web add link:D:/vscode/dsh-session-manager-plus`。
+上游 `335555/dsh-session-manager-plus` 是此 fork 的来源，不包含 1.1.0 的 DSH 0.3 兼容修复。
 
 卸载：
 
@@ -161,7 +161,7 @@ A DeepSeek Harness (Web GUI) plugin that makes a session editable and disposable
 - **Temp-ask panel** — a diskless side conversation that carries the main conversation's *compacted* context (summary + post-compaction turns), re-reads the latest live transcript, streams Markdown, and keeps its QA thread only in the tab's JavaScript memory. It creates no DSH Session, loads no tools, and vanishes when the tab closes or the page refreshes.
 - **Permanent delete** — archives a session, then removes its log and projection cache, detaches workspace references, and clears the archive record. A transactional staging directory makes failures roll back. A session still held by the current process is archived immediately and queued for automatic physical cleanup on the next `dsh` start.
 
-Version 1.1.0 is adapted and verified for DSH 0.3.0-rc.2 (Web profile); its `engines.dsh` range is `^0.3.0-rc.2`. MIT licensed.
+Version 1.1.0 is an independently maintained fork at [331999/dsh-session-manager-plus](https://github.com/331999/dsh-session-manager-plus), forked from [335555/dsh-session-manager-plus](https://github.com/335555/dsh-session-manager-plus) at `fb79663`. It is adapted and verified for DSH 0.3.0-rc.2 (Web profile); its `engines.dsh` range is `^0.3.0-rc.2`. MIT licensed.
 
 ---
 
