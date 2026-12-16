@@ -1,0 +1,326 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { Readable } from 'node:stream'
+import { afterEach, test } from 'node:test'
+
+import { apply } from '../index.js'
+
+const SESSION_A = 'session-11111111-1111-4111-8111-111111111111'
+const SESSION_B = 'session-22222222-2222-4222-8222-222222222222'
+const SESSION_OTHER = 'session-33333333-3333-4333-8333-333333333333'
+
+const homes = []
+
+afterEach(async () => {
+  for (const home of homes.splice(0)) await rm(home, { recursive: true, force: true })
+})
+
+async function makeHome() {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-session-manager-test-'))
+  const home = join(root, 'home')
+  await mkdir(home, { recursive: true })
+  homes.push(root)
+  return home
+}
+
+async function makeSession(home, id, { cache = true } = {}) {
+  for (const project of ['--D-project-one--', '--D-project-two--']) {
+    const dir = join(home, 'sessions', project, id)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'session.v4.jsonl.zstd'), `log-${project}`, 'utf8')
+  }
+  if (cache) {
+    const file = join(home, 'storages', 'session_projcache', 'sessions', `${id}.json`)
+    await mkdir(dirname(file), { recursive: true })
+    await writeFile(file, '{}', 'utf8')
+  }
+}
+
+function makeRegistry(state, { failDetach = false } = {}) {
+  const calls = { archive: 0, unarchive: 0, detach: 0, attach: 0, stopActivity: [] }
+  const workspace = {
+    id: 'workspace-1',
+    get sessionIds() { return [...state.members] },
+    async detachSession(id) {
+      calls.detach += 1
+      if (failDetach) throw new Error('simulated detach failure')
+      state.members.delete(id)
+    },
+    async attachSession(id) {
+      calls.attach += 1
+      state.members.add(id)
+    },
+  }
+  const unrelated = {
+    id: 'workspace-2',
+    sessionIds: [SESSION_OTHER],
+    async detachSession() { assert.fail('unrelated workspace must not be detached') },
+  }
+  return {
+    calls,
+    service: {
+      get archivedSessionIds() { return [...state.archived] },
+      list() { return [workspace, unrelated] },
+      async archiveSession(id, options = {}) {
+        calls.archive += 1
+        calls.stopActivity.push(options.stopActivity === true)
+        state.archived.add(id)
+      },
+      async unarchiveSession(id) {
+        calls.unarchive += 1
+        state.archived.delete(id)
+      },
+    },
+  }
+}
+
+function makeContext(service, liveAgents = new Map(), extras = {}) {
+  const routes = new Map()
+  const cancelCalls = []
+  const webServer = { register(route) { routes.set(route.path, route); return () => {} } }
+  const ctx = {
+    logger: { info() {}, warn() {} },
+    webServer,
+    inject(_deps, callback) { callback(ctx) },
+    on() { return () => {} },
+    get(name) {
+      if (name === 'webServer') return webServer
+      if (name === 'workspaceRegistry') return service
+      if (name === 'agents') {
+        return {
+          get(id) { return liveAgents.get(id) },
+          cancel(id, cause) { cancelCalls.push([id, cause]) },
+        }
+      }
+      if (name === 'sessions') return extras.sessions ?? { get() { return undefined }, list() { return [] } }
+      if (name === 'llm') return extras.llm
+      if (name === 'agentDefaultModel') return extras.defaultModel
+      return undefined
+    },
+  }
+  apply(ctx)
+  return { routes, cancelCalls }
+}
+
+async function post(routes, path, body) {
+  const route = routes.get(path)
+  assert.ok(route, `route ${path} is registered`)
+  const req = Readable.from([Buffer.from(JSON.stringify(body), 'utf8')])
+  req.method = 'POST'
+  req.url = path
+  req.headers = { 'content-type': 'application/json' }
+  return await new Promise((resolve, reject) => {
+    let status = 0
+    let payload = ''
+    const res = {
+      headersSent: false,
+      setHeader() {},
+      writeHead(code) { status = code; this.headersSent = true },
+      write(chunk) { payload += String(chunk) },
+      on() {},
+      writableEnded: false,
+      end(chunk) {
+        if (chunk !== undefined) payload += String(chunk)
+        this.writableEnded = true
+        try { resolve({ status, text: payload, body: JSON.parse(payload) }) } catch {
+          resolve({ status, text: payload, body: payload })
+        }
+      },
+    }
+    route.handler(req, res)
+  })
+}
+
+async function waitFor(predicate, { timeout = 4000, interval = 25 } = {}) {
+  const deadline = Date.now() + timeout
+  for (;;) {
+    if (await predicate()) return
+    if (Date.now() >= deadline) throw new Error('timed out waiting for the expected state')
+    await new Promise((resolve) => setTimeout(resolve, interval))
+  }
+}
+
+test('a cold session is archived, moved out with its cache, detached and unarchived', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  await makeSession(home, SESSION_A)
+  const state = { archived: new Set(), members: new Set([SESSION_A, SESSION_OTHER]) }
+  const { calls, service } = makeRegistry(state)
+  const { routes } = makeContext(service)
+
+  const response = await post(routes, '/dsh-session-manager/delete', { sessionId: SESSION_A })
+  assert.equal(response.status, 200)
+  assert.equal(response.body.ok, true)
+  assert.equal(response.body.deferred, false)
+  assert.equal(response.body.removed.length, 3)
+  assert.deepEqual(response.body.detached, ['workspace-1'])
+  assert.equal(calls.archive, 1)
+  assert.equal(calls.detach, 1)
+  assert.equal(calls.unarchive, 1)
+  assert.deepEqual([...state.members], [SESSION_OTHER])
+  assert.deepEqual([...state.archived], [])
+  await assert.rejects(readFile(join(home, 'sessions', '--D-project-one--', SESSION_A, 'session.v4.jsonl.zstd'), 'utf8'))
+  await assert.rejects(readFile(join(home, 'sessions', '--D-project-two--', SESSION_A, 'session.v4.jsonl.zstd'), 'utf8'))
+  await assert.rejects(readFile(join(home, 'storages', 'session_projcache', 'sessions', `${SESSION_A}.json`), 'utf8'))
+  await assert.rejects(readFile(join(home, 'session-manager-trash'), 'utf8'))
+
+  // A repeated request is an honest not-found, never a destructive second pass.
+  const repeated = await post(routes, '/dsh-session-manager/delete', { sessionId: SESSION_A })
+  assert.equal(repeated.status, 404)
+  assert.equal(repeated.body.ok, false)
+})
+
+test('a failed workspace detach rolls back the log directories and archive state', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  await makeSession(home, SESSION_A)
+  const state = { archived: new Set(), members: new Set([SESSION_A]) }
+  const { service } = makeRegistry(state, { failDetach: true })
+  const { routes } = makeContext(service)
+
+  const response = await post(routes, '/dsh-session-manager/delete', { sessionId: SESSION_A })
+  assert.equal(response.status, 500)
+  assert.equal(response.body.ok, false)
+  assert.match(response.body.error, /回滚/)
+  assert.deepEqual([...state.members], [SESSION_A])
+  assert.deepEqual([...state.archived], [])
+  const one = await readFile(join(home, 'sessions', '--D-project-one--', SESSION_A, 'session.v4.jsonl.zstd'), 'utf8')
+  const two = await readFile(join(home, 'sessions', '--D-project-two--', SESSION_A, 'session.v4.jsonl.zstd'), 'utf8')
+  assert.equal(one, 'log---D-project-one--')
+  assert.equal(two, 'log---D-project-two--')
+})
+
+test('a live session is queued, and the next startup finishes its physical deletion', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  await makeSession(home, SESSION_A)
+  const state = { archived: new Set(), members: new Set([SESSION_A, SESSION_OTHER]) }
+  const first = makeRegistry(state)
+  const liveAgents = new Map([[SESSION_A, { cancel() {} }]])
+  const firstContext = makeContext(first.service, liveAgents)
+
+  const response = await post(firstContext.routes, '/dsh-session-manager/delete', { sessionId: SESSION_A })
+  assert.equal(response.status, 200)
+  assert.equal(response.body.ok, true)
+  assert.equal(response.body.deferred, true)
+  assert.deepEqual([...state.archived], [SESSION_A])
+  assert.deepEqual([...state.members], [SESSION_A, SESSION_OTHER])
+  assert.equal(first.calls.stopActivity[0], true)
+  assert.equal(await readFile(join(home, 'sessions', '--D-project-one--', SESSION_A, 'session.v4.jsonl.zstd'), 'utf8'), 'log---D-project-one--')
+  assert.deepEqual(JSON.parse(await readFile(join(home, 'session-manager-delete-pending.json'), 'utf8')), [SESSION_A])
+
+  // Same durable workspace state, fresh Host with no live AgentHandle: this is
+  // the next dsh process. Its apply() starts the pending-delete sweep.
+  const second = makeRegistry(state)
+  makeContext(second.service, new Map())
+  await waitFor(async () => {
+    const ledger = JSON.parse(await readFile(join(home, 'session-manager-delete-pending.json'), 'utf8'))
+    return ledger.length === 0
+  })
+  assert.deepEqual([...state.members], [SESSION_OTHER])
+  assert.deepEqual([...state.archived], [])
+  await assert.rejects(readFile(join(home, 'sessions', '--D-project-one--', SESSION_A, 'session.v4.jsonl.zstd'), 'utf8'))
+  await assert.rejects(readFile(join(home, 'sessions', '--D-project-two--', SESSION_A, 'session.v4.jsonl.zstd'), 'utf8'))
+  await assert.rejects(readFile(join(home, 'storages', 'session_projcache', 'sessions', `${SESSION_A}.json`), 'utf8'))
+})
+
+test('legacy scratch cleanup removes only ledgered temp sessions and the old scratch routes are gone', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  await makeSession(home, SESSION_B, { cache: true })
+  const state = { archived: new Set(), members: new Set([SESSION_B]) }
+  const { service } = makeRegistry(state)
+  const scratchId = 'session-44444444-4444-4444-8444-444444444444'
+  await makeSession(home, scratchId, { cache: true })
+  await writeFile(join(home, 'session-manager-scratch.json'), JSON.stringify([scratchId]), 'utf8')
+  const { routes } = makeContext(service)
+  await waitFor(async () => {
+    const ledger = JSON.parse(await readFile(join(home, 'session-manager-scratch.json'), 'utf8'))
+    return ledger.length === 0
+  })
+  await assert.rejects(readFile(join(home, 'sessions', '--D-project-one--', scratchId, 'session.v4.jsonl.zstd'), 'utf8'))
+  await assert.rejects(readFile(join(home, 'sessions', '--D-project-two--', scratchId, 'session.v4.jsonl.zstd'), 'utf8'))
+  await assert.rejects(readFile(join(home, 'storages', 'session_projcache', 'sessions', `${scratchId}.json`), 'utf8'))
+  // The unrelated real session was not in the plugin ledger and stays untouched.
+  assert.equal(await readFile(join(home, 'sessions', '--D-project-one--', SESSION_B, 'session.v4.jsonl.zstd'), 'utf8'), 'log---D-project-one--')
+  assert.equal(routes.has('/dsh-session-manager/scratch-open'), false)
+  assert.equal(routes.has('/dsh-session-manager/scratch-close'), false)
+  assert.equal(routes.has('/dsh-session-manager/scratch-ask'), false)
+  assert.equal(routes.has('/dsh-session-manager/scratch-cancel'), false)
+})
+
+test('side-ask streams live transcript context, drops injected context, includes quote context, and passes no tools', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  const events = [
+    { type: 'user/message', seq: 1, time: 1, data: { role: 'user', id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: '主对话里的真实提问' }] } },
+    { type: 'user/message', seq: 2, time: 2, data: { role: 'user', id: 'u2', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'INJECTED_RUNTIME_SECRET' }] } },
+    { type: 'assistant/message', seq: 3, time: 3, data: { turn: 1, step: 1, message: { role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'test' }, content: [{ type: 'text', text: '主对话里的真实回答，包含被选择的那句话。' }] } } },
+    { type: 'turn/end', seq: 4, time: 4, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  const sessions = {
+    get(id) { return id === SESSION_A ? { ownEvents: () => events } : undefined },
+    list() { return [] },
+  }
+  let captured
+  const llm = {
+    stream(options) {
+      captured = options
+      return (async function* () {
+        yield { type: 'reasoning-delta', text: 'unused' }
+        yield { type: 'text-delta', text: '回答' }
+        yield { type: 'text-delta', text: '完毕' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const defaultModel = { currentSelection: () => ({ provider: 'fake', model: 'test', reasoningEffort: 'low' }) }
+  const state = { archived: new Set(), members: new Set() }
+  const { routes } = makeContext(makeRegistry(state).service, new Map(), { sessions, llm, defaultModel })
+  const response = await post(routes, '/dsh-session-manager/side-ask', {
+    sessionId: SESSION_A,
+    quote: '被选择的那句话',
+    quoteSource: '第 1 轮 · 回答',
+    question: '这句话是什么意思？',
+    thread: [{ role: 'user', text: '上一问' }, { role: 'assistant', text: '上一答' }],
+  })
+  assert.equal(response.status, 200)
+  const frames = response.text.trim().split('\n').map((line) => JSON.parse(line))
+  assert.deepEqual(frames.map((frame) => frame.t), ['x', 'x'])
+  assert.equal(frames.map((frame) => frame.d).join(''), '回答完毕')
+  assert.deepEqual(captured.messages.map((message) => message.role), ['user', 'assistant', 'user'])
+  assert.equal(captured.messages[1].source.kind, 'model')
+  assert.equal(captured.provider, 'fake')
+  assert.equal(captured.model, 'test')
+  assert.equal(captured.reasoningEffort, 'low')
+  assert.equal('tools' in captured, false)
+  const prompt = captured.messages.at(-1).content[0].text
+  assert.match(prompt, /主对话里的真实提问/u)
+  assert.match(prompt, /主对话里的真实回答/u)
+  assert.doesNotMatch(prompt, /INJECTED_RUNTIME_SECRET/u)
+  assert.match(prompt, /含被引用的文字/u)
+  assert.match(prompt, /被选择的那句话/u)
+  const allMessages = captured.messages.map((message) => message.content[0].text).join('\n')
+  assert.match(allMessages, /上一问/u)
+  assert.match(allMessages, /上一答/u)
+  await assert.rejects(readFile(join(home, 'session-manager-scratch.json'), 'utf8'))
+  assert.equal(routes.has('/dsh-session-manager/scratch-open'), false)
+
+  // Mid-stream model failures arrive as a structured error frame, not as answer text.
+  llm.stream = () => (async function* () {
+    yield { type: 'text-delta', text: '部分' }
+    yield { type: 'finish', reason: { kind: 'error', failure: { message: '额度不足' } } }
+  })()
+  const failed = await post(routes, '/dsh-session-manager/side-ask', {
+    sessionId: SESSION_A,
+    question: '继续',
+    quote: '',
+    quoteSource: '',
+    thread: [],
+  })
+  const failedFrames = failed.text.trim().split('\n').map((line) => JSON.parse(line))
+  assert.deepEqual(failedFrames.map((frame) => frame.t), ['x', 'e'])
+  assert.equal(failedFrames[1].d, '模型返回错误：额度不足')
+})

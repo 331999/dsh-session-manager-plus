@@ -2,17 +2,17 @@
  * Session Manager Plus — Host half.
  *
  * Two capabilities the shipped Web profile does not provide:
- *   1. permanent deletion of an archived Session (log directory + projection cache),
- *   2. an ephemeral "side question" answer that reads the current conversation as
- *      background but writes nothing back to it.
+ *   1. permanent deletion of a Session (logs, projection cache, workspace and archive records),
+ *   2. a diskless "side question" stream that reads the current conversation as
+ *      background and keeps its QA thread only in the browser tab.
  *
  * Both are exposed as same-origin HTTP routes on the browser carrier, because a
  * plain-JS Client plugin cannot declare generated Remote endpoints.
  */
 import { randomUUID } from 'node:crypto'
-import { readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { isAbsolute, join, resolve as resolvePath } from 'node:path'
+import { basename, join } from 'node:path'
 
 export const name = 'dsh-session-manager-plus'
 
@@ -39,56 +39,6 @@ function harnessHome() {
   const fromEnv = process.env.DSH_HOME
   if (typeof fromEnv === 'string' && fromEnv.length > 0) return fromEnv
   return join(homedir(), '.dsh')
-}
-
-/**
- * The one tool the temp-ask panel gets beyond its preset: `read`.
- *
- * It is registered into the scratch Agent's own scope, so reading a file never
- * needs the coding preset's filesystem suite (and never shows up in the main
- * conversation's tool list).
- */
-function scratchReadTool(cwd) {
-  const resolve = (target) => {
-    const raw = typeof target === 'string' ? target.trim() : ''
-    if (raw === '') throw new Error('path is required')
-    return isAbsolute(raw) ? raw : resolvePath(cwd ?? process.cwd(), raw)
-  }
-  return {
-    name: 'read',
-    description:
-      'Read a UTF-8 text file from the local disk and return it with line numbers. Use this to quote file contents in an answer.',
-    parameters: {
-      type: 'object',
-      properties: {
-        path: { type: 'string', description: 'Absolute path, or a path relative to the working directory.' },
-        offset: { type: 'number', description: '1-based first line to start from (optional).' },
-        limit: { type: 'number', description: 'Maximum number of lines (optional, default 400).' },
-      },
-      required: ['path'],
-      additionalProperties: false,
-    },
-    output: {
-      schema: {
-        type: 'object',
-        properties: { path: { type: 'string' }, content: { type: 'string' }, lines: { type: 'number' } },
-        required: ['path', 'content', 'lines'],
-        additionalProperties: false,
-      },
-      render: (args, value) => [{ type: 'text', text: String(value?.content ?? '') }],
-    },
-    timeoutMs: 15_000,
-    execute: async (args) => {
-      const path = resolve(args?.path)
-      const text = await readFile(path, 'utf8')
-      const all = text.split('\n')
-      const offset = Number.isInteger(args?.offset) && args.offset > 0 ? args.offset : 1
-      const limit = Number.isInteger(args?.limit) && args.limit > 0 ? Math.min(args.limit, 2000) : 400
-      const slice = all.slice(offset - 1, offset - 1 + limit)
-      const content = slice.map((line, index) => `${offset + index}\t${line}`).join('\n')
-      return { path, content, lines: slice.length }
-    },
-  }
 }
 
 async function exists(path) {
@@ -150,7 +100,45 @@ async function sessionLogDirs(home, sessionId) {
   return dirs
 }
 
-/** Text blocks of one derived message, or an empty string for tool-only messages. */
+/**
+ * One-time migration cleanup for scratch Sessions created by plugin versions
+ * before 1.1.0. The current side panel creates no Session at all, so an empty
+ * or absent ledger is the steady state. Only ids in this plugin's own ledger
+ * are touched.
+ */
+async function cleanupLegacyScratch(home) {
+  const ledger = join(home, 'session-manager-scratch.json')
+  let parsed
+  try {
+    parsed = JSON.parse(await readFile(ledger, 'utf8'))
+  } catch {
+    return 0
+  }
+  if (!Array.isArray(parsed)) return 0
+  const ids = [...new Set(parsed.filter((id) => typeof id === 'string' && validSessionId(id)))]
+  const remaining = []
+  for (const id of ids) {
+    let complete = true
+    for (const dir of await sessionLogDirs(home, id)) {
+      try {
+        await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+      } catch {
+        complete = false
+      }
+    }
+    if (!complete) {
+      remaining.push(id)
+      continue
+    }
+    const cacheFile = join(home, 'storages', 'session_projcache', 'sessions', `${id}.json`)
+    if (await exists(cacheFile)) await rm(cacheFile, { force: true }).catch(() => {})
+  }
+  if (remaining.length !== ids.length || remaining.length === 0) {
+    await writeFile(ledger, JSON.stringify(remaining), 'utf8').catch(() => {})
+  }
+  return ids.length - remaining.length
+}
+
 /**
  * The message payload of a message event.
  *
@@ -331,23 +319,10 @@ function quoteContext(events, quote) {
   return around
 }
 
-/** Activity kinds the Harness reports for a session that must stop before it is removed. */
-async function sessionActivity(ctx, sessionId) {
-  try {
-    const result = await ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))
-    return Array.isArray(result) ? result : []
-  } catch {
-    return []
-  }
-}
-
 /**
- * Retire a still-loaded Agent before its log is removed.
- *
- * A loaded Agent's session is the live half of every session list, so its row
- * survives log deletion until the process restarts, and its writer could
- * recreate the directory. The Harness exposes no per-Agent disposal, so the
- * route refuses these Sessions instead of half-deleting them.
+ * Look up a Session still loaded in this Host. Its AgentHandle disposer belongs
+ * to the Session Controller, so physical removal has to wait for the next dsh
+ * start; this plugin archives it now and queues that cleanup durably.
  */
 function liveAgent(ctx, sessionId) {
   return ctx.get('agents')?.get?.(sessionId)
@@ -404,90 +379,8 @@ export function apply(ctx) {
             const body = await readJsonBody(req)
             const sessionId = body?.sessionId
             if (!validSessionId(sessionId)) return json(res, 400, { ok: false, error: 'sessionId 无效' })
-
-            const home = harnessHome()
-            const dirs = await sessionLogDirs(home, sessionId)
-
-            let archived
-            try {
-              archived = await archivedSessionIds(home)
-            } catch (error) {
-              return json(res, 500, { ok: false, error: `读不到归档列表：${String(error?.message ?? error)}` })
-            }
-
-            // A live log may only be removed once the Session is archived; an
-            // already-missing log is a reference cleanup and needs no archive mark.
-            if (dirs.length > 0 && !archived.includes(sessionId)) {
-              return json(res, 409, { ok: false, error: '只有已归档的会话允许彻底删除。' })
-            }
-
-            if (dirs.length > 0) {
-              const activity = await sessionActivity(ctx, sessionId)
-              if (activity.length > 0) {
-                const kinds = activity.map((item) => item?.kind ?? 'turn').join('、')
-                return json(res, 409, { ok: false, error: `这个会话还在活动（${kinds}），先停止它再删除。` })
-              }
-              if (liveAgent(ctx, sessionId)) {
-                return json(res, 409, {
-                  ok: false,
-                  error: '这个会话还留在本次运行的进程里（这次打开过它）。重启 dsh 之后再删除，才能连进程里的记录一起清掉。',
-                })
-              }
-            }
-
-            let unarchived = false
-            try {
-              await ctx.get('workspaceRegistry')?.unarchiveSession?.(sessionId)
-              unarchived = true
-            } catch {
-              unarchived = false
-            }
-
-            const removed = []
-            for (const dir of dirs) {
-              try {
-                await rm(dir, { recursive: true, force: true })
-                removed.push(dir)
-              } catch (error) {
-                return json(res, 500, {
-                  ok: false,
-                  error: `删除失败：${String(error?.message ?? error)}`,
-                  removed,
-                  unarchived,
-                })
-              }
-            }
-
-            const cacheFile = join(home, 'storages', 'session_projcache', 'sessions', `${sessionId}.json`)
-            if (await exists(cacheFile)) {
-              try {
-                await rm(cacheFile, { force: true })
-                removed.push(cacheFile)
-              } catch {
-                // the cache is derived state: a failure here is not a failed deletion
-              }
-            }
-
-            // Drop the id from every workspace's manual order, or the sidebar keeps
-            // a title-only row for a Session whose log no longer exists.
-            const detached = []
-            const registry = ctx.get('workspaceRegistry')
-            if (registry?.list) {
-              for (const workspace of registry.list()) {
-                try {
-                  await workspace.detachSession(sessionId)
-                  detached.push(workspace.id)
-                } catch {
-                  // keep deleting: one workspace's bookkeeping must not block the rest
-                }
-              }
-            }
-
-            if (dirs.length === 0 && detached.length === 0) {
-              return json(res, 404, { ok: false, error: '找不到这个会话的日志文件。' })
-            }
-
-            return json(res, 200, { ok: true, removed, unarchived, detached, sessionId })
+            const result = await deleteSessionRequest(sessionId)
+            return json(res, result.status, result.body)
           })().catch((error) => json(res, 500, { ok: false, error: String(error?.message ?? error) }))
         },
       }),
@@ -527,469 +420,311 @@ export function apply(ctx) {
       }),
     )
 
-    // ---------------------------------------------------------- scratch session
+    // ---------------------------------------------------- permanent deletion
     //
-    // The temp-ask panel answers inside a real throwaway Session: it gets the same
-    // tools, cwd and model as the conversation, and the Host hands this plugin the
-    // AgentHandle, so `dispose()` plus removing its log is a true "delete on close".
+    // DSH 0.3 exposes archival and cold-session discovery, but no per-Agent
+    // disposer or delete API. A cold session is therefore moved out of the
+    // sessions tree (with rollback), then its caches and workspace references
+    // are removed. A session still held by this Host is archived immediately
+    // and recorded in a durable ledger; the startup sweep finishes its physical
+    // deletion the next time dsh starts, after the AgentHandle has been released.
 
-    const scratches = new Map()
-    const SCRATCH_TIMEOUT_MS = 180_000
-    const SCRATCH_LEDGER = 'session-manager-scratch.json'
+    const PENDING_DELETE_LEDGER = 'session-manager-delete-pending.json'
+    const TRASH_DIRECTORY = 'session-manager-trash'
+    const deleting = new Set()
+    let pendingDeleteQueue = Promise.resolve()
 
-    // The Agent publishes every model chunk as `agent/assistant-stream`; the frame
-    // carries an attempt id built as `<sessionId>:<attempt>`, which is how a chunk
-    // finds the panel currently streaming that scratch Session.
-    disposers.push(
-      ctx.on('agent/assistant-stream', (payload) => {
-        const frame = payload?.frame
-        const attempt = typeof frame?.attemptId === 'string' ? frame.attemptId : ''
-        if (attempt === '') return
-        const cut = attempt.lastIndexOf(':')
-        const sessionId = cut > 0 ? attempt.slice(0, cut) : attempt
-        const entry = scratches.get(sessionId)
-        if (entry && typeof entry.onFrame === 'function') entry.onFrame(frame)
-      }),
-    )
-
-    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
-    /**
-     * Scratch ids are written down as they are created, so a panel that never got
-     * to close (crashed browser, killed dsh) cannot leave invisible logs behind:
-     * the next startup deletes whatever is still listed.
-     */
-    async function readScratchLedger(home) {
+    async function readPendingDeletes(home) {
       try {
-        const text = await readFile(join(home, SCRATCH_LEDGER), 'utf8')
+        const text = await readFile(join(home, PENDING_DELETE_LEDGER), 'utf8')
         const parsed = JSON.parse(text)
-        return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string' && validSessionId(id)) : []
+        return Array.isArray(parsed)
+          ? [...new Set(parsed.filter((id) => typeof id === 'string' && validSessionId(id)))]
+          : []
       } catch {
         return []
       }
     }
 
-    async function writeScratchLedger(home, ids) {
-      try {
-        await writeFile(join(home, SCRATCH_LEDGER), JSON.stringify(ids), 'utf8')
-      } catch {
-        // the ledger is a cleanup aid, never a requirement
-      }
+    async function writePendingDeletes(home, ids) {
+      // This ledger is the only proof that an archived live session was meant
+      // to be deleted, so its write failure must abort the deletion request.
+      const target = join(home, PENDING_DELETE_LEDGER)
+      const temporary = `${target}.${process.pid}.tmp`
+      await writeFile(temporary, JSON.stringify(ids), 'utf8')
+      await rename(temporary, target)
     }
 
-    // Two panels opening at once must not lose one id to a read-modify-write race,
-    // so every ledger change runs through one queue.
-    let ledgerQueue = Promise.resolve()
-    function withLedger(task) {
-      const run = ledgerQueue.then(task, task)
-      ledgerQueue = run.catch(() => {})
+    function withPendingDeleteLedger(task) {
+      const run = pendingDeleteQueue.then(task, task)
+      pendingDeleteQueue = run.catch(() => {})
       return run
     }
 
-    async function addScratchId(home, scratchId) {
-      await withLedger(async () => {
-        const ids = await readScratchLedger(home)
-        if (!ids.includes(scratchId)) await writeScratchLedger(home, [...ids, scratchId])
+    async function addPendingDelete(home, sessionId) {
+      await withPendingDeleteLedger(async () => {
+        const ids = await readPendingDeletes(home)
+        if (!ids.includes(sessionId)) await writePendingDeletes(home, [...ids, sessionId])
       })
     }
 
-    async function removeScratchId(home, scratchId) {
-      await withLedger(async () => {
-        const ids = await readScratchLedger(home)
-        if (ids.includes(scratchId)) await writeScratchLedger(home, ids.filter((id) => id !== scratchId))
+    async function removePendingDelete(home, sessionId) {
+      await withPendingDeleteLedger(async () => {
+        const ids = await readPendingDeletes(home)
+        if (ids.includes(sessionId)) await writePendingDeletes(home, ids.filter((id) => id !== sessionId))
       })
+    }
+
+    function sessionIsLive(sessionId) {
+      return Boolean(liveAgent(ctx, sessionId) || ctx.get('sessions')?.get?.(sessionId))
+    }
+
+    async function sessionWasArchived(registry, home, sessionId) {
+      try {
+        if (Array.isArray(registry?.archivedSessionIds)) return registry.archivedSessionIds.includes(sessionId)
+      } catch {
+        // Fall back to the durable workspace registry file.
+      }
+      try {
+        return (await archivedSessionIds(home)).includes(sessionId)
+      } catch {
+        return false
+      }
+    }
+
+    function liveSessionRace(sessionId) {
+      const error = new Error(`会话 ${sessionId} 在删除过程中被重新载入，本次删除已取消。`)
+      error.code = 'SESSION_LIVE'
+      return error
     }
 
     /**
-     * What the scratch Session has produced after `from`: the answer text and the
-     * reasoning that led to it, kept apart so the panel can show the thinking.
+     * Physically remove one session that is not loaded in this Host.
+     * @returns {{ok: true, status: number, body: object} | {ok: false, notFound: true}}
      */
-    function scratchAnswer(session, from) {
-      let events = []
-      try {
-        events = session.ownEvents().slice(from)
-      } catch {
-        return { text: '', reasoning: '' }
+    async function deleteColdSession(home, sessionId) {
+      const dirs = await sessionLogDirs(home, sessionId)
+      const cacheFiles = []
+      const cacheFile = join(home, 'storages', 'session_projcache', 'sessions', `${sessionId}.json`)
+      if (await exists(cacheFile)) cacheFiles.push(cacheFile)
+
+      const registry = ctx.get('workspaceRegistry')
+      const allWorkspaces = registry?.list?.() ?? []
+      const workspaces = allWorkspaces.filter((workspace) =>
+        typeof workspace?.detachSession === 'function'
+        && (!Array.isArray(workspace.sessionIds) || workspace.sessionIds.includes(sessionId)))
+      const wasArchived = await sessionWasArchived(registry, home, sessionId)
+      if (dirs.length === 0 && cacheFiles.length === 0 && workspaces.length === 0 && !wasArchived) {
+        return { ok: false, notFound: true }
       }
-      const texts = []
-      const thoughts = []
-      for (const event of events) {
-        if (event?.type !== 'assistant/message') continue
-        const content = eventMessage(event)?.content
-        if (!Array.isArray(content)) continue
-        for (const block of content) {
-          if (typeof block?.text !== 'string' || block.text === '') continue
-          if (block.type === 'text') texts.push(block.text)
-          else if (block.type === 'reasoning' || block.type === 'thinking') thoughts.push(block.text)
+      if (sessionIsLive(sessionId)) throw liveSessionRace(sessionId)
+
+      // Archive first so the session disappears from the sidebar before any
+      // files move. The public registry write is the only durable visibility
+      // switch; a filesystem-only deletion would leave an unopenable row.
+      let archivedByUs = false
+      if (dirs.length > 0 && !wasArchived) {
+        if (typeof registry?.archiveSession !== 'function') {
+          throw new Error('当前宿主没有 workspaceRegistry.archiveSession，无法安全删除会话。')
+        }
+        await registry.archiveSession(sessionId, { stopActivity: true })
+        archivedByUs = true
+      }
+      if (sessionIsLive(sessionId)) {
+        if (archivedByUs) await registry?.unarchiveSession?.(sessionId).catch(() => {})
+        throw liveSessionRace(sessionId)
+      }
+
+      // Stage a same-volume rename first. Nothing is irreversibly removed until
+      // every log directory is out of the sessions tree, and a failure while
+      // moving puts everything back and restores the archive state.
+      const trashRoot = join(home, TRASH_DIRECTORY, `delete-${sessionId}-${randomUUID()}`)
+      await mkdir(trashRoot, { recursive: true })
+      const moved = []
+      try {
+        for (const [index, dir] of dirs.entries()) {
+          const target = join(trashRoot, `${index}-${basename(dir)}`)
+          await rename(dir, target)
+          moved.push({ from: dir, to: target })
+        }
+      } catch (error) {
+        for (const item of moved.reverse()) {
+          await rename(item.to, item.from).catch(() => {})
+        }
+        await rm(trashRoot, { recursive: true, force: true }).catch(() => {})
+        if (archivedByUs) await registry?.unarchiveSession?.(sessionId).catch(() => {})
+        throw error
+      }
+
+      const warnings = []
+      const removedCaches = []
+      for (const file of cacheFiles) {
+        try {
+          await rm(file, { force: true, maxRetries: 3, retryDelay: 100 })
+          removedCaches.push(file)
+        } catch (error) {
+          warnings.push(`投影缓存未能删除：${String(error?.message ?? error)}`)
         }
       }
-      return { text: texts.join('\n').trim(), reasoning: thoughts.join('\n').trim() }
+
+      // Detach the id from every workspace that still accounts for it. If the
+      // registry refuses a detach, restore references, log directories and the
+      // previous archive state rather than leave a half-deleted session.
+      const detached = []
+      try {
+        for (const workspace of workspaces) {
+          await workspace.detachSession(sessionId)
+          detached.push(workspace)
+        }
+      } catch (error) {
+        for (const workspace of detached.reverse()) {
+          try {
+            if (typeof workspace.attachSession === 'function') await workspace.attachSession(sessionId)
+          } catch (restoreError) {
+            warnings.push(`工作区引用回滚失败（${workspace.id}）：${String(restoreError?.message ?? restoreError)}`)
+          }
+        }
+        for (const item of moved.reverse()) {
+          try {
+            await rename(item.to, item.from)
+          } catch (restoreError) {
+            warnings.push(`会话日志回滚失败（${item.from}）：${String(restoreError?.message ?? restoreError)}`)
+          }
+        }
+        if (archivedByUs) await registry?.unarchiveSession?.(sessionId).catch(() => {})
+        await rm(trashRoot, { recursive: true, force: true }).catch(() => {})
+        error.message = warnings.length === 0
+          ? `删除失败，已回滚：${String(error?.message ?? error)}`
+          : `删除失败，且部分回滚需要人工检查：${warnings.join('；')}`
+        throw error
+      }
+
+      let unarchived = false
+      try {
+        if (typeof registry?.unarchiveSession === 'function') {
+          await registry.unarchiveSession(sessionId)
+          unarchived = true
+        }
+      } catch (error) {
+        warnings.push(`归档记录未能移除：${String(error?.message ?? error)}`)
+      }
+
+      let trashRemoved = false
+      try {
+        await rm(trashRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+        trashRemoved = true
+      } catch (error) {
+        warnings.push(`回收站目录未能清空（${trashRoot}）：${String(error?.message ?? error)}`)
+      }
+
+      return {
+        ok: true,
+        status: 200,
+        body: {
+          ok: true,
+          deferred: false,
+          sessionId,
+          removed: [...dirs, ...removedCaches],
+          detached: detached.map((workspace) => workspace.id),
+          unarchived,
+          trashRemoved,
+          ...(warnings.length === 0 ? {} : { warnings }),
+        },
+      }
     }
 
-    async function dropScratchFiles(scratchId) {
-      const home = harnessHome()
-      let dirs = []
+    async function deferLiveDeletion(home, sessionId) {
+      const registry = ctx.get('workspaceRegistry')
+      if (typeof registry?.archiveSession !== 'function') {
+        return {
+          status: 503,
+          body: { ok: false, error: '当前宿主没有 workspaceRegistry.archiveSession，无法安全删除会话。' },
+        }
+      }
+      await addPendingDelete(home, sessionId)
       try {
-        dirs = await sessionLogDirs(home, scratchId)
-      } catch {
-        dirs = []
-      }
-      for (const dir of dirs) {
+        await registry.archiveSession(sessionId, { stopActivity: true })
+        // Already-archived sessions make archiveSession an idempotent no-op;
+        // cancel explicitly so an already archived live Agent cannot keep work.
         try {
-          await rm(dir, { recursive: true, force: true })
+          liveAgent(ctx, sessionId)?.cancel?.({ kind: 'user' })
         } catch {
-          // a refused removal leaves one log behind; the row is already unloaded
+          // Archive admission still blocks any later model step.
+        }
+      } catch (error) {
+        await removePendingDelete(home, sessionId).catch(() => {})
+        return {
+          status: 500,
+          body: { ok: false, error: `标记彻底删除失败：${String(error?.message ?? error)}` },
         }
       }
-      const cacheFile = join(home, 'storages', 'session_projcache', 'sessions', `${scratchId}.json`)
-      if (await exists(cacheFile)) {
-        try {
-          await rm(cacheFile, { force: true })
-        } catch {
-          // derived state only
-        }
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          deferred: true,
+          sessionId,
+          message: '会话已归档，并已记入待删除队列。它仍被当前 dsh 进程占用；下次启动 dsh 时会自动清除它的日志、投影缓存和会话记录。',
+        },
       }
     }
 
-    disposers.push(
-      webServer.register({
-        kind: 'exact',
-        path: `${ROUTE_PREFIX}/scratch-open`,
-        handler: (req, res) => {
-          void (async () => {
-            if (req.method !== 'POST') return json(res, 405, { ok: false, error: 'POST only' })
-            const agents = ctx.get('agents')
-            if (!agents || typeof agents.create !== 'function') {
-              return json(res, 503, { ok: false, error: '宿主没有提供 agents 服务。' })
-            }            const body = await readJsonBody(req)
-            const parentSessionId = typeof body?.parentSessionId === 'string' ? body.parentSessionId : ''
-            const live = ctx.get('sessions')?.list?.() ?? []
-            const parent = live.find((session) => session.id === parentSessionId)
-            const parentAgent = parentSessionId && agents.get ? agents.get(parentSessionId) : undefined
-            const cwd = parentAgent?.session?.header?.cwd ?? parent?.cwd
-            const selection = ctx.get('agentDefaultModel')?.currentSelection?.()
-            const scratchId = `session-${randomUUID()}`
-            // No fork seed: a history full of the main conversation's tool calls makes
-            // the panel agent replay them ("tool result has no matching call") instead
-            // of answering. The memory travels as a plain text transcript in the first
-            // message instead — same recall, no tool protocol involved.
-            // `origin: 'subagent'` is what keeps this Session out of the sidebar: the
-            // session list hides subagent-origin sessions outright, and without it the
-            // panel shows up under 未分组 titled with the transcript's first line.
-            const baseMeta = { ...(cwd === undefined ? {} : { cwd }), origin: 'subagent', delegationDepth: 1 }
-            // Whatever the preset gives this Agent, the panel only needs one extra
-            // tool of its own: `read`. Registering it into the scratch Agent's scope
-            // keeps file access confined to the panel.
-            const presetId = 'standard'
-            const createOptions = {
-              sessionId: scratchId,
-              meta: { ...baseMeta, agentPreset: presetId },
-              setup: (agentCtx) => {
-                // Keep only the inherited `read` (immediately shadowed by the
-                // panel's own read tool below). An ALLOW list is essential here:
-                // MCP servers register their tools after this Agent is created,
-                // and a deny list snapshotted now would miss them — the model
-                // would then wander off calling FreeCAD/computer-use tools
-                // instead of answering. An allow list also removes tools that
-                // appear later.
-                try {
-                  agentCtx.tools.restrict({ allow: ['read'] })
-                } catch {
-                  // A preset without an inherited `read` (or an older Host):
-                  // fall back to denying the tools visible right now.
-                  try {
-                    const schemas = typeof agentCtx.tools?.schemas === 'function' ? agentCtx.tools.schemas() : []
-                    const names = schemas.map((schema) => schema?.name).filter((toolName) => typeof toolName === 'string' && toolName !== '')
-                    if (names.length > 0) agentCtx.tools.restrict({ deny: names })
-                  } catch {
-                    // a refused restriction costs tokens, never the panel
-                  }
-                }
-                try {
-                  agentCtx.tools.register(scratchReadTool(cwd))
-                } catch {
-                  // a refused registration costs capability, never the panel
-                }
-              },
-              // A directly created agent carries no model of its own; borrow the
-              // profile default so the scratch turn behaves like the conversation.
-              ...(selection?.provider && selection?.model
-                ? {
-                    agentOptions: {
-                      provider: selection.provider,
-                      model: selection.model,
-                      ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
-                    },
-                  }
-                : {}),
-            }
-            try {
-              const handle = await agents.create(createOptions)
-              // Re-assert the allow list once the Agent is live, when every
-              // inherited tool (including the MCP servers' tools) is known to
-              // the scope. This is the restriction that actually keeps the
-              // panel to its own `read`.
-              try {
-                handle.agent.ctx.tools.restrict({ allow: ['read'] })
-              } catch {
-                // the setup-time restriction stays in effect
-              }
-              scratches.set(scratchId, { handle, turns: 0, onFrame: null, syncedThrough: 0, createdAt: Date.now() })
-              await addScratchId(harnessHome(), scratchId)
-              json(res, 200, { ok: true, scratchId, preset: presetId })
-            } catch (error) {
-              json(res, 500, { ok: false, error: String(error?.message ?? error) })
-            }
-          })().catch((error) => json(res, 500, { ok: false, error: String(error?.message ?? error) }))
-        },
-      }),
-    )
+    async function deleteSessionRequest(sessionId) {
+      if (deleting.has(sessionId)) {
+        return { status: 409, body: { ok: false, error: '这个会话正在删除中，请勿重复操作。' } }
+      }
+      deleting.add(sessionId)
+      try {
+        const home = harnessHome()
+        if (sessionIsLive(sessionId)) return await deferLiveDeletion(home, sessionId)
+        try {
+          const result = await deleteColdSession(home, sessionId)
+          if (result.notFound) {
+            return { status: 404, body: { ok: false, error: '找不到这个会话的日志、缓存或工作区记录。' } }
+          }
+          try {
+            await removePendingDelete(home, sessionId)
+          } catch {
+            // A stale id left in the ledger is harmless: the startup sweep treats
+            // an already-deleted session as a successful no-op.
+          }
+          return result
+        } catch (error) {
+          if (error?.code === 'SESSION_LIVE') return await deferLiveDeletion(home, sessionId)
+          return { status: 500, body: { ok: false, error: `删除失败：${String(error?.message ?? error)}` } }
+        }
+      } catch (error) {
+        return { status: 500, body: { ok: false, error: `删除失败：${String(error?.message ?? error)}` } }
+      } finally {
+        deleting.delete(sessionId)
+      }
+    }
 
-    disposers.push(
-      webServer.register({
-        kind: 'exact',
-        path: `${ROUTE_PREFIX}/scratch-ask`,
-        handler: (req, res) => {
-          void (async () => {
-            if (req.method !== 'POST') return json(res, 405, { ok: false, error: 'POST only' })
-            const body = await readJsonBody(req)
-            const scratchId = body?.scratchId
-            const entry = scratches.get(scratchId)
-            if (!entry) return json(res, 404, { ok: false, error: '这个临时会话已经不在了。' })
-            const question = typeof body?.question === 'string' ? body.question.trim() : ''
-            const quote = typeof body?.quote === 'string' ? body.quote.trim().slice(0, 20_000) : ''
-            const quoteSource = typeof body?.quoteSource === 'string' ? body.quoteSource.trim().slice(0, 120) : ''
-            if (question === '') return json(res, 400, { ok: false, error: '追问内容为空。' })
-
-            // Every turn, not just the first: a quote selected while the panel is
-            // already open is exactly as much a quote as the first one.
-            const parentAgent = ctx.get('agents')?.get?.(body?.sessionId)
-            const events = validSessionId(body?.sessionId) ? await persistedEvents(ctx, body.sessionId) : []
-            const parts = []
-            if (entry.turns === 0) {
-              // The conversation travels as text, not as fork history: enough for the
-              // model to recall it, without a tool-call protocol it cannot honour. It
-              // is read off the model-visible surface, so a compacted conversation
-              // arrives as its checkpoint summary plus the turns after it.
-              const digest = surfaceTranscript(parentAgent?.session, events, { perMessage: 4000, total: 100000 })
-              if (digest !== '') {
-                parts.push(
-                  `【主对话记录】以下是这次提问之前的对话内容，只作背景参考：不要接着完成其中的任务、不要模仿其中的工具调用，不要为了寻找背景去翻文件或会话日志；只回答最后那个问题。如果问题里附了「用户选中的文字」，问题针对的就是那段文字。\n\n${digest}`,
-                )
-              }
-            } else {
-              // The panel can outlive several main-conversation turns: hand it what
-              // happened since, so the snapshot does not go stale while it stays open.
-              const delta = surfaceTranscript(parentAgent?.session, events, {
-                after: typeof entry.syncedThrough === 'number' ? entry.syncedThrough : 0,
-                perMessage: 2000,
-                total: 30000,
-              })
-              if (delta !== '') parts.push(`【主对话新增内容】下面是上次追问之后主对话里新增的回合，同样只作背景参考。\n\n${delta}`)
-            }
-            if (quote !== '') {
-              // The quote may come from a part of the conversation that was compacted
-              // away (or from before this snapshot), so on its own it would arrive
-              // without the turns it belongs to.
-              const around = quoteContext(events, quote)
-              const quoted = quote.trim()
-              if (around !== '') parts.push(`【引用文字所在的消息（整条消息，仅作上下文）】\n${around}`)
-              // Always print the selected passage itself. The surrounding messages
-              // often contain it, but a long message gives no clue *which* part was
-              // selected — a model that has to guess may go hunting through files or
-              // session logs instead of answering the question.
-              parts.push(`【用户在主对话中选中的文字${quoteSource === '' ? '' : `（${quoteSource}）`}】\n「${quoted}」`)
-            }
-            parts.push(entry.turns === 0 ? `【追问】\n${question}` : question)
-            const text = parts.join('\n\n')
-            let latestEnd = 0
-            let latestEndTime = 0
-            for (const event of events) {
-              if (event?.type === 'turn/end' && typeof event.seq === 'number' && event.seq >= latestEnd) {
-                latestEnd = event.seq
-                latestEndTime = typeof event.time === 'number' ? event.time : latestEndTime
-              }
-            }
-            entry.syncedThrough = latestEnd
-
-            res.writeHead(200, {
-              'content-type': 'application/x-ndjson; charset=utf-8',
-              'cache-control': 'no-store',
-              'x-accel-buffering': 'no',
-            })
-
-            const session = entry.handle.agent.session
-            const from = session.ownEvents().length
-            let sentText = ''
-            let sentThought = ''
-            const emit = (t, d) => res.write(`${JSON.stringify({ t, d })}\n`)
-            // Tell the panel how far its background now reaches, so the header can
-            // stop looking like a frozen snapshot the moment a quote pulls new turns in.
-            if (latestEndTime > 0) emit('sync', latestEndTime)
-            const drain = (state) => {
-              if (state.reasoning.length > sentThought.length && state.reasoning.startsWith(sentThought)) {
-                emit('r', state.reasoning.slice(sentThought.length))
-                sentThought = state.reasoning
-              }
-              if (state.text.length > sentText.length && state.text.startsWith(sentText)) {
-                emit('x', state.text.slice(sentText.length))
-                sentText = state.text
-              }
-            }
-            const seen = () => {
-              try {
-                return session.ownEvents().slice(from)
-              } catch {
-                return []
-              }
-            }
-            const finished = () => seen().some((event) => event?.type === 'turn/end')
-            try {
-              // Live frames: the Agent publishes every model chunk as
-              // `agent/assistant-stream`, which is what makes the panel type along
-              // instead of jumping to the finished answer. A failed attempt is retried
-              // from scratch, so a new attempt tells the panel to clear what the
-              // previous one had already printed. Frames carry a per-attempt `index`;
-              // a chunk that does not advance it was delivered twice (two subscribers
-              // after a plugin reload) and must not be printed twice.
-              let attempts = 0
-              let lastIndex = -1
-              entry.onFrame = (frame) => {
-                if (frame?.type === 'start') {
-                  attempts += 1
-                  lastIndex = -1
-                  sentText = ''
-                  sentThought = ''
-                  if (attempts > 1) emit('reset', '')
-                  return
-                }
-                if (frame?.type !== 'chunk') return
-                if (typeof frame.index === 'number') {
-                  if (frame.index <= lastIndex) return
-                  lastIndex = frame.index
-                }
-                const chunk = frame.chunk
-                // Keep the running totals in step with what was printed: the closing
-                // pass compares the committed message against them, and a stale total
-                // makes it print the whole answer a second time.
-                if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
-                  sentText += chunk.text
-                  emit('x', chunk.text)
-                } else if (chunk?.type === 'reasoning-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
-                  sentThought += chunk.text
-                  emit('r', chunk.text)
-                }
-              }
-              // Drive the owned agent directly: the handle is ours, so the turn runs
-              // in this scratch Session and nothing lands in the user's conversation.
-              const drive = Promise.resolve().then(() => {
-                entry.handle.agent.followup({
-                  id: randomUUID(),
-                  role: 'user',
-                  content: [{ type: 'text', text }],
-                  source: { kind: 'user' },
-                })
-              })
-              const deadline = Date.now() + SCRATCH_TIMEOUT_MS
-              let failed = null
-              drive.catch((error) => {
-                failed = error
-              })
-              while (!finished() && failed === null && Date.now() < deadline) {
-                await sleep(150)
-              }
-              if (failed !== null) {
-                emit('e', `追问失败：${String(failed?.message ?? failed)}`)
-              } else if (Date.now() >= deadline) {
-                // Report why the attempts kept failing instead of a bare timeout.
-                let reason = ''
-                try {
-                  for (const event of seen()) {
-                    if (event?.type !== 'assistant/attempt') continue
-                    const failure = event.data?.stream?.find?.((entry) => entry?.chunk?.type === 'finish')?.chunk?.reason?.failure
-                    if (failure?.message) reason = String(failure.message)
-                  }
-                } catch {
-                  // diagnostics only
-                }
-                emit('e', `追问超时${reason === '' ? '' : `：${reason}`}`)
-              } else {
-                // Whatever the live frames missed (a chunk published before this
-                // request attached) comes from the committed message.
-                drain(scratchAnswer(session, from))
-                if (sentText === '') {
-                  const kinds = seen().map((event) => event?.type).join(',')
-                  const detail = JSON.stringify(seen().map((event) => ({ t: event?.type, d: event?.data }))).slice(0, 1200)
-                  emit('e', `追问没有产生文本；会话事件：${kinds === '' ? '无' : kinds}\n${detail}`)
-                }
-              }
-              entry.turns += 1
-            } catch (error) {
-              emit('e', `追问失败：${String(error?.message ?? error)}`)
-            } finally {
-              entry.onFrame = null
-              res.end()
-            }
-          })().catch((error) => {
-            if (!res.headersSent) json(res, 500, { ok: false, error: String(error?.message ?? error) })
-            else res.end()
-          })
-        },
-      }),
-    )
-
-    disposers.push(
-      webServer.register({
-        kind: 'exact',
-        path: `${ROUTE_PREFIX}/scratch-cancel`,
-        handler: (req, res) => {
-          void (async () => {
-            if (req.method !== 'POST') return json(res, 405, { ok: false, error: 'POST only' })
-            const body = await readJsonBody(req)
-            const scratchId = body?.scratchId
-            const entry = scratches.get(scratchId)
-            if (!entry) return json(res, 200, { ok: true, cancelled: false })
-            try {
-              // Same call the user's own stop button makes: cancel the running turn
-              // and drop what was queued for it.
-              const result = entry.handle.agent.cancel({ kind: 'user' })
-              if (result && typeof result.then === 'function') await result.catch(() => {})
-              json(res, 200, { ok: true, cancelled: true })
-            } catch (error) {
-              json(res, 500, { ok: false, error: String(error?.message ?? error) })
-            }
-          })().catch((error) => json(res, 500, { ok: false, error: String(error?.message ?? error) }))
-        },
-      }),
-    )
-
-    disposers.push(
-      webServer.register({
-        kind: 'exact',
-        path: `${ROUTE_PREFIX}/scratch-close`,
-        handler: (req, res) => {
-          void (async () => {
-            if (req.method !== 'POST') return json(res, 405, { ok: false, error: 'POST only' })
-            const body = await readJsonBody(req)
-            const scratchId = body?.scratchId
-            const entry = scratches.get(scratchId)
-            if (entry) {
-              scratches.delete(scratchId)
-              try {
-                await entry.handle.dispose()
-              } catch {
-                // disposal failures must not block removing the log
-              }
-            }
-            if (validSessionId(scratchId)) {
-              await dropScratchFiles(scratchId)
-              await removeScratchId(harnessHome(), scratchId)
-            }
-            json(res, 200, { ok: true })
-          })().catch((error) => json(res, 500, { ok: false, error: String(error?.message ?? error) }))
-        },
-      }),
-    )
+    async function sweepPendingDeletions(home) {
+      // A process that died mid-transaction may have left bytes in this
+      // plugin-owned directory after their session ids had left the sessions
+      // tree. Finishing that cleanup is safe and does not touch any other path.
+      try {
+        await rm(join(home, TRASH_DIRECTORY), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+      } catch {
+        // Best effort; a later startup or explicit delete can try again.
+      }
+      const ids = await readPendingDeletes(home)
+      let cleaned = 0
+      for (const sessionId of ids) {
+        if (sessionIsLive(sessionId)) continue
+        try {
+          const result = await deleteColdSession(home, sessionId)
+          if (result.ok || result.notFound) {
+            await removePendingDelete(home, sessionId)
+            cleaned += 1
+          }
+        } catch (error) {
+          ctx.logger?.warn?.(`[session-manager] could not finish deleting ${sessionId}: ${String(error?.message ?? error)}`)
+        }
+      }
+      if (cleaned > 0) ctx.logger?.info?.(`[session-manager] finished deleting ${cleaned} pending session(s)`)
+    }
 
     disposers.push(
       webServer.register({
@@ -1014,7 +749,10 @@ export function apply(ctx) {
               return json(res, 500, { ok: false, error: '读不到默认模型配置。' })
             }
 
-            const events = validSessionId(sessionId) ? await persistedEvents(ctx, sessionId) : []
+            // Prefer the live Session's in-memory events: the newest turn may not
+            // have reached the JSONL file yet, and the panel must see what the main
+            // conversation just said. It falls back to durable storage when cold.
+            const events = validSessionId(sessionId) ? await sessionEvents(ctx, sessionId) : []
             const digest = surfaceTranscript(ctx.get('agents')?.get?.(sessionId)?.session, events)
 
             const messages = []
@@ -1034,19 +772,31 @@ export function apply(ctx) {
 
             const first = []
             if (digest !== '') first.push(`【主对话最近的背景】\n${digest}`)
-            if (quote !== '') first.push(`【用户在主对话中选中的文字${quoteSource === '' ? '' : `（${quoteSource}）`}】\n「${quote}」`)
+            if (quote !== '') {
+              const around = quoteContext(events, quote)
+              if (around !== '') first.push(`【引用文字所在的消息（整条消息，仅作上下文）】\n${around}`)
+              first.push(`【用户在主对话中选中的文字${quoteSource === '' ? '' : `（${quoteSource}）`}】\n「${quote}」`)
+            }
             first.push(`【追问】\n${question}`)
             messages.push({ role: 'user', content: [{ type: 'text', text: first.join('\n\n') }] })
 
             const controller = new AbortController()
-            req.on('close', () => controller.abort())
+            // IncomingMessage 'close' now fires after the body was consumed, which
+            // is before the stream starts. The RESPONSE close tells us the browser
+            // really went away (Stop button, tab closed, page refreshed).
+            res.on('close', () => {
+              if (!res.writableEnded) controller.abort()
+            })
 
             res.writeHead(200, {
-              'content-type': 'text/plain; charset=utf-8',
+              'content-type': 'application/x-ndjson; charset=utf-8',
               'cache-control': 'no-store',
               'x-accel-buffering': 'no',
             })
 
+            const emit = (type, data) => {
+              if (!res.destroyed && !res.writableEnded) res.write(`${JSON.stringify({ t: type, d: data })}\n`)
+            }
             try {
               const stream = llm.stream({
                 provider: selection.provider,
@@ -1058,17 +808,18 @@ export function apply(ctx) {
               })
               for await (const chunk of stream) {
                 if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
-                  res.write(chunk.text)
+                  emit('x', chunk.text)
                 } else if (chunk?.type === 'finish' && chunk.reason?.kind === 'error') {
-                  res.write(`\n\n[模型返回错误：${chunk.reason.failure?.message ?? 'unknown'}]`)
+                  emit('e', `模型返回错误：${chunk.reason.failure?.message ?? 'unknown'}`)
+                  break
                 }
               }
             } catch (error) {
               if (!controller.signal.aborted) {
-                res.write(`\n\n[追问失败：${String(error?.message ?? error)}]`)
+                emit('e', `追问失败：${String(error?.message ?? error)}`)
               }
             } finally {
-              res.end()
+              if (!res.writableEnded) res.end()
             }
           })().catch((error) => {
             if (!res.headersSent) json(res, 500, { ok: false, error: String(error?.message ?? error) })
@@ -1078,18 +829,19 @@ export function apply(ctx) {
       }),
     )
 
-    // Startup sweep: a panel that never closed leaves its scratch Session on disk.
-    // The ledger names exactly those ids, so nothing else is touched.
-    void (async () => {
-      const home = harnessHome()
-      const stale = await readScratchLedger(home)
-      if (stale.length === 0) return
-      for (const scratchId of stale) {
-        await dropScratchFiles(scratchId)
-      }
-      await writeScratchLedger(home, [])
-      ctx.logger?.info?.(`[session-manager] cleaned ${stale.length} leftover temp-ask session(s)`)
-    })().catch(() => {})
+    // Startup sweeps. Each ledger names exactly its own ids, so nothing else
+    // is touched: the pending-delete ledger finishes deletions requested for
+    // live sessions, and the legacy scratch ledger is one-time migration cleanup
+    // for temp Sessions created by older plugin versions. New side questions
+    // never create a Session or a scratch ledger.
+    ctx.inject(['workspaceRegistry', 'agents', 'sessions'], () => {
+      void sweepPendingDeletions(harnessHome()).catch((error) => {
+        ctx.logger?.warn?.(`[session-manager] pending deletion sweep failed: ${String(error?.message ?? error)}`)
+      })
+      void cleanupLegacyScratch(harnessHome()).then((cleaned) => {
+        if (cleaned > 0) ctx.logger?.info?.(`[session-manager] cleaned ${cleaned} leftover temp-ask session(s)`)
+      }).catch(() => {})
+    })
 
     return () => {
       for (const dispose of disposers.splice(0)) dispose()

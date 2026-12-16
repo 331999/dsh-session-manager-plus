@@ -4,20 +4,25 @@
 
 DeepSeek Harness（DSH）Web 界面的插件。装上之后，会话里多出四个能力：**就地改历史提问**、**划选即引用 / 引用追问**、**用完即删的旁路追问面板**、**彻底删除会话**。
 
+当前目录是 **1.1.0 修复版**，基于上游 `335555/dsh-session-manager-plus` 的 `fb79663` 提交适配 **DSH 0.3.0-rc.2 / Web profile**。本机通过 `plugin_manager` 以本地目录方式安装；改动尚未推送到 GitHub。
+
 ---
 
 ## 装
 
+本机已安装版指向这个修复目录：
+
 ```bash
-dsh plugin --profile web add github:335555/dsh-session-manager-plus
+dsh plugin --profile web add link:D:/vscode/dsh-session-manager-plus
 ```
 
 然后重开 `dsh web`（客户端代码要重新加载）。
+上游原版仍可用 `dsh plugin --profile web add github:335555/dsh-session-manager-plus` 安装，但不包含本目录里的 1.1.0 修复。
 
 卸载：
 
 ```bash
-dsh plugin --profile web remove session-manager-plus
+dsh plugin --profile web remove dsh-session-manager-plus
 ```
 
 ---
@@ -45,18 +50,16 @@ dsh plugin --profile web remove session-manager-plus
 
 ### 2. 划选 → 引用 / 引用追问
 
-选中对话里的任意文字，浮动条上出现两个按钮：
+选中对话里的任意文字时，DSH 0.3 自带的浮动条提供 **引用文本**；插件在同一条浮条上追加 **引用追问**，不再另画一条重复的工具条：
 
-![划选操作](docs/images/1-selection-actions.png)
-
-- **引用**：把这段原文做成胶囊放进输入框——按**光标位置**插入，能和已经打了一半的字混排；
+- **引用文本**：使用 DSH 原生引用，把选中的文字作为引用块放进输入框；
 - **引用追问**：直接把这段原文带进右侧追问面板（见下一条）。
 
-**可以引用多次**：一段一段选、一段一段插，一条消息里挂几个引用都行，每个胶囊各自独立，中间照常打字：
+另外，悬停自己发过的整条提问会看到 **复制 / 编辑 / 引用**。这里的「引用」会把整条提问做成引用胶囊插到光标处；可以多次点击、和已经打了一半的字混排：
 
 ![输入框里的引用胶囊](docs/images/2-composer-chip.png)
 
-发送之后，消息里仍然保持这个胶囊，而模型收到的是结构化的引用块（几个引用就是几个块）：
+发送之后，消息里仍然保持这个胶囊，而模型收到的是结构化的引用块（几个引用就是几个块；`docs/images` 中的截图来自旧版布局，功能位置以当前页面为准）：
 
 ```
 <chat_selection agent_id="session-…" turn="42" role="回答">
@@ -64,21 +67,19 @@ dsh plugin --profile web remove session-manager-plus
 </chat_selection>
 ```
 
-### 3. 临时追问：一个用完即删的旁路会话
+### 3. 临时追问：用完即删、完全不落盘的旁路面板
 
-点「引用追问」，右侧栏开一个**临时会话**：
+点「引用追问」，右侧栏开一个**临时追问面板**：
 
-- 它**带着主对话的上下文**——而且是**压缩摘要 + 压缩点之后的原文**，跟主对话模型看到的完全一致；
-- **面板开着也不会过时**：每次追问前会先看主对话有没有新增回合，有就把新增的部分一起带上（只带增量，不重发全量）；
-- **引用每轮都算数**：不是只有第一句能引用；开着面板再划一段、再点「引用追问」，那一段同样会被定位、带上前后文；
+- 它**带着主对话的上下文**——读取当前实时会话的可见消息面：压缩摘要 + 压缩点之后的对话，与主对话模型看到的上下文一致；未刷盘的最后一轮也能读到；
+- **面板开着也不会过时**：每次追问都会重新读取主对话的最新事件，所以新回合或新的引用马上生效；同一面板里的上一问/上一答也会作为对话历史带上；
+- **引用每轮都算数**：开着面板再划一段、再点「引用追问」，新引用会带进同一个面板作为**下一次提问**的引用；已有问答、草稿和正在生成的回答都不会被清空；
 - **引用来自被压缩掉的部分也不怕**：选中的原文总会单独列出来；它所在的消息会被定位回原文，并把前后各两条消息一起带上（标出「（含被引用的文字）」），所以它知道那句是在什么语境里说的；
-- 回答**实时流式**输出，思考过程折在「思考」块里，正文按 Markdown 渲染（标题/列表/表格/代码块）；
-- **每个对话一个面板**：面板跟着它所属的主对话走，切到别的对话再切回来，问题、回答、思考都还在，背后的临时会话也还活着；**关掉标签页才算丢弃**；
-- 你觉得它答得不错，可以把结论复制回主对话；**关掉标签页，这段对话连同它背后的会话一起销毁**，主对话里不留任何记录。
+- 回答**实时流式**输出并按 Markdown 渲染（标题/列表/表格/代码块）；生成中可点停止，浏览器断开后 Host 会中止模型请求；
+- **每个对话一个面板**：面板跟着它所属的主对话走，切到别的对话再切回来，当前页面内的线程还在；**关掉标签页才算丢弃**；
+- **不创建临时 DSH 会话、不加载任何工具、不写会话日志**。问答只存在当前标签页的 JavaScript 内存里；关掉标签页或刷新页面就消失，主对话里不留任何记录，磁盘上也不会多出可恢复的副本。
 
-两处额度都是 **10 万字**：主对话转录 10 万字（超出保留最新的部分），引用上下文同样 10 万字、每条消息最多 2 万字——引用是这次提问的核心，优先级高于背景，宁可多带也不截断。一般对话根本用不到，只有特别长的会话才会触发截断。
-
-它很轻：只挂一个 `read`（能读文件），其余工具定义一个都不加载，所以第一句回答通常 **1 秒级**，成本也低。
+两处额度都是 **10 万字**：主对话转录 10 万字（超出保留最新的部分），引用上下文同样 10 万字、每条消息最多 2 万字——引用是这次提问的核心，优先级高于背景，一般对话根本用不到截断。
 
 面板头部会标出它属于哪个对话、以及**从对话的哪个时间点开始**：
 
@@ -90,18 +91,18 @@ dsh plugin --profile web remove session-manager-plus
 
 ![会话菜单](docs/images/4-delete-menu.png)
 
-它会先把会话归档、再删掉日志目录和索引缓存——不是"从列表里藏起来"。删除过程中任何一步失败会自动回滚，不会留下半个会话。
+它会先把会话归档、再删掉日志目录和投影缓存、解除工作区引用并清理归档记录——不是"从列表里藏起来"。日志目录先按事务改名到插件回收站，任何一步失败都会恢复日志、归档状态和工作区引用。
 
-如果会话正开在某个标签页或进程里，需要重启 `dsh` 才能删除；
+如果会话正开在某个标签页或进程里，DSH 0.3 没有公开的单 Agent 卸载接口。确认删除后，插件会**立即归档并向待删除队列写入持久记录**，当前 `dsh` 进程退出、下次启动时会自动完成日志、投影缓存和会话记录的物理删除；你不需要重启后再手动操作一遍。
 
 ## 一点实现说明
 
 <details>
-<summary><b>为什么面板只挂一个 read 工具？</b></summary>
+<summary><b>为什么旁路追问完全不创建会话？</b></summary>
 
-`ctx.agents.create()` 建出来的 agent 会继承**全局**工具（memory / 待办 / 技能 / MCP…），预设里的文件工具根本不会挂上来。所以插件的做法是：用 `allow: ['read']` 白名单只留一个 `read`（MCP 这类之后才注册的工具同样进不来），再给它注册一个自己的 `read`。
+在 DSH 0.3 上，`tools.restrict({ allow: [...] })` 只能屏蔽**继承**的工具，而且 allow 里的名字必须是已继承的工具；其他插件（例如 CUA）还会把 `cua_run_code` 直接注册进 Agent 自己的作用域，restriction 无法隐藏它。旧版为了让旁路面板能读文件而创建真实 Agent/Session，即使加了 `allow: ['read']` 仍会在请求头里露出全局工具。
 
-顺带的好处是：没有几十个 MCP 工具的定义，请求更小、回答更快。
+1.1.0 改成由 Host 直接调用 `ctx.llm.stream()`：系统提示 + 当前可见对话 + 本轮引用 + 同一面板的历史，**不发送任何工具定义，也不创建 Agent 或 Session**。关闭标签页只需清掉浏览器内存；即使浏览器崩溃或 Host 重启，也不会留下临时会话日志。
 
 </details>
 
@@ -112,7 +113,10 @@ dsh plugin --profile web remove session-manager-plus
 
 - 会话日志 `$DSH_HOME/sessions/<workspace>/<session-id>/`
 - 引文原文 `localStorage`（`dsh.session-manager.quotes.v1`，最多 80 条）
-- 临时会话账本 `$DSH_HOME/session-manager-scratch.json`（启动时清理上次残留）
+- 旁路追问的问答线程：只在当前标签页的 JavaScript 内存中，不写入会话日志、localStorage 或磁盘
+- 旧版临时会话账本 `$DSH_HOME/session-manager-scratch.json`（仅用于从旧版迁移时清理一次；1.1.0 不再创建临时会话）
+- 待删除队列 `$DSH_HOME/session-manager-delete-pending.json`（启动时自动完成残留删除，成功后立即移除 id）
+- 删除暂存目录 `$DSH_HOME/session-manager-trash/`（只在一次物理删除事务期间暂存，启动时清空残留）
 
 </details>
 
@@ -120,7 +124,10 @@ dsh plugin --profile web remove session-manager-plus
 
 ## 已知限制
 
-- 在 **DSH 0.2.1-rc.2 + Web profile** 上开发和验证，更早/更新的版本可能要对齐内部 API。
+- 在 **DSH 0.3.0-rc.2 + Web profile** 上验证；声明支持 `^0.3.0-rc.2`，更早版本不在此修复版的支持范围内。
+- 仍被当前 `dsh` 进程占用的会话无法在同一进程内释放其 `AgentHandle`：界面会立刻归档隐藏，磁盘清理在下次启动时自动完成。
+- 「覆盖」在 DSH 里需要先 fork 出一个同题的新会话，再由新会话接管；旧会话按上面的选项归档或彻底删除，不会原地修改原始事件日志。
+- 旁路追问面板按设计不调用任何工具，也不能读文件；需要工具或脚本操作请回到主对话。面板线程不跨页面刷新保留，关闭标签页即丢弃。
 
 ---
 
@@ -128,8 +135,9 @@ dsh plugin --profile web remove session-manager-plus
 
 ```
 .
-├── index.js          # Host 半边：HTTP 路由（删除、临时会话、文件转发）
+├── index.js          # Host 半边：HTTP 路由（删除、无盘追问流、文件转发）
 ├── client.js         # 浏览器半边：气泡、编辑器、面板、菜单、对话框
+├── test/host.test.mjs # 删除事务/回滚/延迟清理、旧版临时会话迁移、追问上下文回归
 ├── cordis.patch.yml  # 把插件挂进 profile
 ├── icon.svg
 ├── locale/{zh,en}.json
@@ -140,6 +148,8 @@ Host 半边在 `webServer` 上开同源路由；浏览器半边通过 `window.__
 
 本地调试：把仓库链接进 profile（`dsh plugin --profile web add link:D:/path/to/repo`），改客户端代码后 `Ctrl+R`，改 Host 代码后重新挂载插件或重启 `dsh web`。
 
+运行 Host 侧回归测试：`node --test test/host.test.mjs`（或 `pnpm test`）。
+
 ---
 
 ## English
@@ -147,11 +157,11 @@ Host 半边在 `webServer` 上开同源路由；浏览器半边通过 `window.__
 A DeepSeek Harness (Web GUI) plugin that makes a session editable and disposable:
 
 - **Edit a past prompt in place** — overwrite the session or fork a branch from that turn.
-- **Select text → Quote / Ask aside** — quotes become chips in the composer, sent messages keep them, and the model receives a structured `<chat_selection>` block.
-- **Temp-ask panel** — a throwaway side conversation that carries the main conversation's *compacted* context (summary + post-compaction turns), streams live, renders Markdown, reads files via a single `read` tool, and is destroyed when you close the tab.
-- **Permanent delete** — archives a session, then removes its log and cache, with rollback on failure.
+- **Select text → Quote / Ask aside** — DSH 0.3's native selection pill offers **Quote text**; the plugin adds **Quoted ask** to that same pill. Whole user messages also have a plugin **Quote** action that inserts a structured `<chat_selection>` chip.
+- **Temp-ask panel** — a diskless side conversation that carries the main conversation's *compacted* context (summary + post-compaction turns), re-reads the latest live transcript, streams Markdown, and keeps its QA thread only in the tab's JavaScript memory. It creates no DSH Session, loads no tools, and vanishes when the tab closes or the page refreshes.
+- **Permanent delete** — archives a session, then removes its log and projection cache, detaches workspace references, and clears the archive record. A transactional staging directory makes failures roll back. A session still held by the current process is archived immediately and queued for automatic physical cleanup on the next `dsh` start.
 
-Requires DSH 0.2.1-rc.2 (Web profile). MIT licensed.
+Version 1.1.0 is adapted and verified for DSH 0.3.0-rc.2 (Web profile); its `engines.dsh` range is `^0.3.0-rc.2`. MIT licensed.
 
 ---
 

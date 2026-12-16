@@ -31,16 +31,18 @@ window.__ModuleLoader__.load({
       'edit.cancel': '取消',
       'edit.empty': '内容不能为空。',
       'edit.imageFailed': '有 {count} 个附件读不出来，这次先不提交，免得丢附件。',
+      'edit.shortcut': 'Ctrl/⌘ + Enter 发送 · Esc 取消',
       'version.title': '选择版本处理方式',
       'version.hint': '编辑后的提问会替换这条消息，并从它重新开始。原会话里这条消息之后的内容不会进入新版本。',
       'version.overwrite': '覆盖当前版本',
       'version.overwriteDesc': '新版本取代当前会话。',
       'version.archiveOld': '把原会话存入「已归档」（不勾选就彻底删掉）',
-      'version.notDeleted': '原会话已进「已归档」。这次运行的进程还留着它，重启 dsh 后可以在那里彻底删除。',
+      'version.notDeleted': '原会话已归档，但自动删除请求没有完成。请重新打开会话菜单使用「彻底删除」；若它已在待删除队列里，下次启动 dsh 会自动清理。',
       'version.branch': '另存为新分支',
       'version.branchDesc': '当前会话保持不动，新版本成为一条独立的分支会话。',
       'version.working': '正在创建新版本…',
       'version.failed': '没能创建新版本：{message}',
+      'version.archiveFailed': '新版本已创建并打开，但旧会话处理失败：{message}',
       'quote.action': '引用',
       'quote.whole': '把整条提问引用到输入框',
       'quote.marked': '已引用',
@@ -54,10 +56,10 @@ window.__ModuleLoader__.load({
       'ask.title': '临时追问',
       'ask.subtitle': '临时提问，不进主对话',
       'ask.placeholder': '追问点什么…（Enter 发送，Shift+Enter 换行）',
-      'ask.placeholderShort': '发消息或创建任务，/ 调用指令',
       'ask.send': '发送',
       'ask.stop': '停止',
       'ask.clear': '清空',
+      'ask.clearConfirm': '再点一次清空',
       'ask.clearQuote': '去掉这段引用',
       'ask.thinking': '正在思考…',
       'ask.thinkingLabel': '思考',
@@ -65,14 +67,15 @@ window.__ModuleLoader__.load({
       'ask.branchAt': '{time} 起',
       'ask.branchAtHint': '从这个时间点的对话开始；之后主对话新增的回合，会在下一次提问时一起带上',
       'ask.syncedTo': '已跟进到 {time}',
-      'ask.ephemeral': '关掉这个标签页，这些追问就消失了。',
+      'ask.ephemeral': '不调用工具、不读文件；关掉标签页就消失，不创建会话、不写入磁盘。',
       'ask.noSession': '先在左侧打开一个会话。',
       'ask.greeting': '侧边追问：基于主对话背景回答，关闭即丢弃，不写入任何会话记录。',
       'delete.menu': '彻底删除',
       'delete.title': '彻底删除这个会话？',
       'delete.body': '会话日志和投影缓存会从磁盘删除，无法恢复。',
-      'delete.archiveFirst': '这个会话还没归档，会先归档再删；如果这次运行的进程还占着它，删除会被拒绝，会话恢复原状。',
-      'delete.liveHint': '这个会话如果本次运行中还打开过（还留在进程里），需要重启 dsh 之后再删。',
+      'delete.archiveFirst': '删除前会先归档会话；若当前 dsh 进程仍占用它，它会立即从列表隐藏，并在下次启动时自动完成磁盘清理。',
+      'delete.liveHint': '本次运行中打开过的会话仍被进程占用。确认删除后它会先进入归档，你无需再次操作；重启 dsh 时插件会自动清除日志、投影缓存和会话记录。',
+      'delete.deferred': '会话已归档并记入待删除队列。当前 dsh 进程释放后，下次启动会自动清除它的日志、缓存和记录。',
       'delete.note': '{title}',
       'delete.confirm': '彻底删除',
       'delete.cancel': '取消',
@@ -87,16 +90,18 @@ window.__ModuleLoader__.load({
       'edit.cancel': 'Cancel',
       'edit.empty': 'The message cannot be empty.',
       'edit.imageFailed': '{count} attachment(s) could not be read, so nothing was submitted — nothing was lost.',
+      'edit.shortcut': 'Ctrl/⌘ + Enter to send · Esc to cancel',
       'version.title': 'Choose how to keep this version',
       'version.hint': 'The edited message replaces this one and the conversation continues from it. Messages after it are not carried over.',
       'version.overwrite': 'Overwrite this version',
       'version.overwriteDesc': 'The new version replaces this conversation.',
       'version.archiveOld': 'Move the original conversation to Archived (unchecked deletes it)',
-      'version.notDeleted': 'The original conversation is in Archived. This run still holds it, so it can be deleted for good after dsh restarts.',
+      'version.notDeleted': 'The original conversation is archived, but the automatic delete request did not finish. Open its menu and use Delete permanently again; if it is already queued, the next dsh start finishes the cleanup automatically.',
       'version.branch': 'Save as a new branch',
       'version.branchDesc': 'Keep this conversation untouched and continue the edited message as a separate branch.',
       'version.working': 'Creating the new version…',
       'version.failed': 'Could not create the new version: {message}',
+      'version.archiveFailed': 'The new version was created and opened, but handling the original conversation failed: {message}',
       'quote.action': 'Quote',
       'quote.whole': 'Quote this message into the composer',
       'quote.marked': 'Quoted',
@@ -110,10 +115,10 @@ window.__ModuleLoader__.load({
       'ask.title': 'Temp ask',
       'ask.subtitle': 'Temporary, never enters the conversation',
       'ask.placeholder': 'Ask a follow-up… (Enter to send, Shift+Enter for a newline)',
-      'ask.placeholderShort': 'Send a message, / for commands',
       'ask.send': 'Send',
       'ask.stop': 'Stop',
       'ask.clear': 'Clear',
+      'ask.clearConfirm': 'Click again to clear',
       'ask.clearQuote': 'Remove this quote',
       'ask.thinking': 'Thinking…',
       'ask.thinkingLabel': 'Thinking',
@@ -121,14 +126,15 @@ window.__ModuleLoader__.load({
       'ask.branchAt': 'from {time}',
       'ask.branchAtHint': 'The conversation from this moment on; turns added afterwards are handed over with the next question',
       'ask.syncedTo': 'caught up to {time}',
-      'ask.ephemeral': 'Close this tab and the questions are gone.',
+      'ask.ephemeral': 'No tools or file access; close this tab and the thread is gone — no session, no disk writes.',
       'ask.noSession': 'Open a conversation on the left first.',
       'ask.greeting': 'Side chat answers with the conversation as background. Nothing is written back.',
       'delete.menu': 'Delete permanently',
       'delete.title': 'Delete this conversation permanently?',
       'delete.body': 'The session log and its projection cache are removed from disk. This cannot be undone.',
-      'delete.archiveFirst': 'This conversation is not archived yet, so it is archived first and then deleted; if this run still holds it, the delete is refused and the conversation is put back.',
-      'delete.liveHint': 'A Session still loaded in this run (opened since startup) can only be deleted after restarting dsh.',
+      'delete.archiveFirst': 'Deleting archives the conversation first. If this dsh process still holds it, it is hidden from the list now and permanently cleaned up automatically on the next start.',
+      'delete.liveHint': 'A conversation opened in this run is still held by the process. Confirming moves it to Archived; no second action is needed. On the next dsh start the plugin removes its log, projection cache, and session records.',
+      'delete.deferred': 'The conversation is archived and queued for deletion. Its log, cache, and records will be removed automatically after the current dsh process exits and dsh starts again.',
       'delete.note': '{title}',
       'delete.confirm': 'Delete permanently',
       'delete.cancel': 'Cancel',
@@ -330,26 +336,6 @@ window.__ModuleLoader__.load({
     const QUOTE_STORE_KEY = 'dsh.session-manager.quotes.v1'
     const QUOTE_LIMIT = 80
 
-    // Whether an overwrite moves the original conversation to Archived. Kept in
-    // the browser so the answer the user gave once is not asked again every time.
-    const ARCHIVE_PREF_KEY = 'dsh.session-manager.archive-old.v1'
-
-    function readArchivePreference() {
-      try {
-        return localStorage.getItem(ARCHIVE_PREF_KEY) !== '0'
-      } catch {
-        return true
-      }
-    }
-
-    function writeArchivePreference(value) {
-      try {
-        localStorage.setItem(ARCHIVE_PREF_KEY, value ? '1' : '0')
-      } catch {
-        // a preference is nice to have, never required
-      }
-    }
-
     function readQuoteMap() {
       try {
         const raw = localStorage.getItem(QUOTE_STORE_KEY)
@@ -426,13 +412,13 @@ window.__ModuleLoader__.load({
     /**
      * The right column is one surface shared by every Session, so a panel's thread
      * would be wiped by switching conversations. Each Session therefore keeps its
-     * own thread, draft and scratch Session here, and the panel restores them when
-     * that conversation comes back on screen.
+     * own in-memory thread and draft here, and the panel restores them when that
+     * conversation comes back on screen. Closing the tab deletes the entry.
      */
     const panelMemory = new Map()
 
     function panelStateFor(sessionId) {
-      return panelMemory.get(sessionId) ?? { thread: [], draft: '', quote: '', quoteSource: '', scratchId: '', branchAt: 0, syncedAt: 0 }
+      return panelMemory.get(sessionId) ?? { thread: [], draft: '', quote: '', quoteSource: '', branchAt: 0, syncedAt: 0 }
     }
 
     function rememberPanel(sessionId, patch) {
@@ -490,8 +476,8 @@ window.__ModuleLoader__.load({
       return parsed
     }
 
-    /** Read one streamed text response into `onDelta`. */
-    async function readTextStream(response, onDelta) {
+    /** Read the side-ask NDJSON stream: text deltas and structured stream errors. */
+    async function readSideAskStream(response, onDelta) {
       if (!response.ok || !response.body) {
         const text = await response.text().catch(() => '')
         let message = text
@@ -502,62 +488,6 @@ window.__ModuleLoader__.load({
         }
         throw new Error(message || `HTTP ${response.status}`)
       }
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      for (;;) {
-        const chunk = await reader.read()
-        if (chunk.done) break
-        const text = decoder.decode(chunk.value, { stream: true })
-        if (text !== '') onDelta(text)
-      }
-    }
-
-    async function streamSideAsk({ sessionId, quote, quoteSource, question, thread, signal, onDelta }) {
-      const response = await fetch(`${API}/side-ask`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ sessionId, quote, quoteSource, question, thread }),
-        signal,
-      })
-      await readTextStream(response, onDelta)
-    }
-
-    /**
-     * The panel's preferred transport: a throwaway Session this plugin owns.
-     * `openScratch` hands back its id, the answer streams out of a real turn, and
-     * `closeScratch` disposes the agent and removes its log — nothing survives.
-     */
-    async function openScratch(sessionId) {
-      const response = await fetch(`${API}/scratch-open`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ parentSessionId: sessionId }),
-      })
-      const body = await response.json().catch(() => null)
-      if (!response.ok || !body || body.ok !== true || typeof body.scratchId !== 'string') {
-        throw new Error(body?.error ?? `HTTP ${response.status}`)
-      }
-      return body.scratchId
-    }
-
-    async function askScratch({ scratchId, sessionId, quote, quoteSource, question, signal, onDelta, onReasoning, onReset, onSync }) {
-      const response = await fetch(`${API}/scratch-ask`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ scratchId, sessionId, quote, quoteSource, question }),
-        signal,
-      })
-      if (!response.ok || !response.body) {
-        const text = await response.text().catch(() => '')
-        let message = text
-        try {
-          message = JSON.parse(text).error || text
-        } catch {
-          // keep raw text
-        }
-        throw new Error(message || `HTTP ${response.status}`)
-      }
-      // The Host streams one JSON object per line: { t: 'r' | 'x' | 'e', d }.
       const reader = response.body.getReader()
       const decoder = new TextDecoder()
       let buffer = ''
@@ -567,12 +497,10 @@ window.__ModuleLoader__.load({
         if (trimmed === '' || failure !== null) return
         try {
           const event = JSON.parse(trimmed)
-          if (event?.t === 'r') onReasoning(String(event.d ?? ''))
-          else if (event?.t === 'x') onDelta(String(event.d ?? ''))
-          else if (event?.t === 'reset') onReset()
-          else if (event?.t === 'sync') onSync(Number(event.d ?? 0))
+          if (event?.t === 'x') onDelta(String(event.d ?? ''))
           else if (event?.t === 'e') failure = new Error(String(event.d ?? '追问失败'))
         } catch (error) {
+          // A mixed old-Host/new-client reload may still return plain text.
           if (error instanceof SyntaxError) onDelta(trimmed)
           else throw error
         }
@@ -583,41 +511,23 @@ window.__ModuleLoader__.load({
         buffer += decoder.decode(chunk.value, { stream: true })
         let index
         while ((index = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.slice(0, index)
+          handleLine(buffer.slice(0, index))
           buffer = buffer.slice(index + 1)
-          handleLine(line)
         }
       }
+      buffer += decoder.decode()
       handleLine(buffer)
       if (failure !== null) throw failure
     }
 
-    async function closeScratch(scratchId) {
-      if (!scratchId) return
-      try {
-        await fetch(`${API}/scratch-close`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ scratchId }),
-          keepalive: true,
-        })
-      } catch {
-        // the Host also drops the log on its own; this is best effort
-      }
-    }
-
-    /** Cancel the scratch Session's running turn (the panel's stop button). */
-    async function cancelScratch(scratchId) {
-      if (!scratchId) return
-      try {
-        await fetch(`${API}/scratch-cancel`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ scratchId }),
-        })
-      } catch {
-        // a failed cancel only costs tokens; the panel itself already stopped
-      }
+    async function streamSideAsk({ sessionId, quote, quoteSource, question, thread, signal, onDelta }) {
+      const response = await fetch(`${API}/side-ask`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId, quote, quoteSource, question, thread }),
+        signal,
+      })
+      await readSideAskStream(response, onDelta)
     }
 
     // --------------------------------------------------------------- markdown
@@ -1052,6 +962,7 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'sm-inlineFoot' },
+          h('span', { className: 'sm-inlineHint' }, t('edit.shortcut')),
           h('button', { type: 'button', className: 'sm-ghostBtn sm-smallBtn', onClick: onCancel }, t('edit.cancel')),
           h('button', { type: 'button', className: 'sm-primaryBtn sm-smallBtn', onClick: submit }, t('edit.send')),
         ),
@@ -1059,7 +970,7 @@ window.__ModuleLoader__.load({
     }
 
     function UserNodeView(props) {
-      const { node, renderFactorySlot, loadImage, sessionId } = props
+      const { node, renderFactorySlot, loadImage, sessionId, renderSlot, renderSlotChain } = props
       const data = node.data || {}
       const rowRef = React.useRef(null)
       const rowKey = String(node.key ?? data.seq ?? node.anchorSeq ?? '')
@@ -1087,6 +998,16 @@ window.__ModuleLoader__.load({
       // used, so a sent message reads like it did while it was being written.
       // (Hooks stay above every early return: skipping one would crash the row.)
       const segments = React.useMemo(() => splitQuotes(parts.text), [parts.text])
+      // DSH 0.3 gives each durable user row pluggable actions and a message-source
+      // seat. This renderer replaces the built-in node so it can host the inline
+      // editor; keep forwarding both seats instead of silently dropping actions
+      // contributed by other plugins (for example dsh-rewind).
+      const beforeMessage = typeof renderSlotChain === 'function'
+        ? renderSlotChain('conversation.chat.user.before', { source: data.source, kind: 'user' }, { fallback: null })
+        : null
+      const extraUserActions = !editing && typeof data.messageId === 'string' && data.messageId !== '' && typeof renderSlot === 'function'
+        ? renderSlot('conversation.chat.user-actions', { messageId: data.messageId })
+        : null
 
       const commit = (text) => {
         editors.set({ key: null })
@@ -1153,6 +1074,7 @@ window.__ModuleLoader__.load({
       return h(
         'div',
         { className: 'sm-userRow', ref: rowRef },
+        beforeMessage,
         segments
           ? h(
               React.Fragment,
@@ -1167,7 +1089,7 @@ window.__ModuleLoader__.load({
                 : null,
               h(
                 'div',
-                { className: 'sm-ownBubble' },
+                { className: 'sm-ownBubble', 'data-message-bubble': '', 'data-text-interaction-source': '' },
                 segments.map((segment, index) =>
                   segment.kind === 'quote'
                     ? h(
@@ -1209,6 +1131,7 @@ window.__ModuleLoader__.load({
               icon('quote', 13),
               h('span', null, t('quote.action')),
             ),
+            extraUserActions,
           ),
           // The clock is metadata, not an action: it stays put while the buttons
           // fade in, which is what the transcript does everywhere else.
@@ -1219,134 +1142,47 @@ window.__ModuleLoader__.load({
 
     // ------------------------------------------------------------- selected text
 
-    /** Describe the current selection when it sits in conversation prose. */
-    function selectionInfo() {
-      const selection = typeof window.getSelection === 'function' ? window.getSelection() : null
-      if (!selection || selection.isCollapsed || selection.rangeCount === 0) return null
-      const text = selection.toString().trim()
-      if (text === '') return null
-      const range = selection.getRangeAt(0)
-      let node = range.commonAncestorContainer
-      if (node && node.nodeType === 3) node = node.parentElement
-      if (!node || typeof node.closest !== 'function') return null
-      if (node.closest('.sm-selbar, .sm-mask, [data-composer-card], [data-lexical-editor], input, textarea')) return null
-      if (!node.closest('[data-conversation-content]')) return null
-      const rect = range.getBoundingClientRect()
-      if (!rect || (rect.width === 0 && rect.height === 0)) return null
-      return { text: text.slice(0, 8000), rect, range, source: sourceOfNode(range.startContainer) }
-    }
-
-    function SelectionBar() {
-      const [bar, setBar] = React.useState(null)
-
-      React.useEffect(() => {
-        let timer = 0
-        const clear = () => {
-          setBar((current) => (current === null ? current : null))
-        }
-        const refresh = () => {
-          const info = selectionInfo()
-          if (!info) {
-            clear()
-            return
-          }
-          const width = 168
-          const left = Math.min(Math.max(8, info.rect.left + info.rect.width / 2 - width / 2), window.innerWidth - width - 8)
-          const above = info.rect.top > 60
-          const top = above ? info.rect.top - 44 : Math.min(info.rect.bottom + 8, window.innerHeight - 48)
-          setBar({ text: info.text, left, top, range: info.range, source: info.source })
-        }
-        const schedule = () => {
-          if (timer) clearTimeout(timer)
-          timer = setTimeout(() => {
-            timer = 0
-            refresh()
-          }, 16)
-        }
-        const onMouseUp = (event) => {
-          if (event.target && event.target.closest && event.target.closest('.sm-selbar')) return
-          setTimeout(schedule, 0)
-        }
-        const onKeyUp = (event) => {
-          if (event.key === 'Escape') {
-            clear()
-            return
-          }
-          if (event.shiftKey || event.key === 'Shift') setTimeout(schedule, 0)
-        }
-        const onSelectionChange = () => {
-          const selection = window.getSelection()
-          if (!selection || selection.isCollapsed) clear()
-        }
-        const onScroll = () => clear()
-
-        document.addEventListener('mouseup', onMouseUp, true)
-        document.addEventListener('keyup', onKeyUp, true)
-        document.addEventListener('selectionchange', onSelectionChange)
-        window.addEventListener('scroll', onScroll, true)
-        window.addEventListener('resize', onScroll)
-        return () => {
-          if (timer) clearTimeout(timer)
-          document.removeEventListener('mouseup', onMouseUp, true)
-          document.removeEventListener('keyup', onKeyUp, true)
-          document.removeEventListener('selectionchange', onSelectionChange)
-          window.removeEventListener('scroll', onScroll, true)
-          window.removeEventListener('resize', onScroll)
-        }
-      }, [])
-
-      if (!bar) return null
-
-      const dismiss = () => {
-        setBar(null)
+    // DSH 0.3 owns the selection pill and its primary quote action. Add only
+    // the secondary "quoted ask" entry to that pill instead of drawing a second
+    // toolbar over it. readText() is the host's validated selection API.
+    function SelectionAskAction(props) {
+      const ask = () => {
+        let text = ''
         try {
-          window.getSelection()?.removeAllRanges()
+          text = typeof props.readText === 'function' ? String(props.readText() ?? '') : ''
         } catch {
-          // nothing to clear
+          // the selection may have vanished; try the DOM below
         }
+        let range
+        let source
+        try {
+          const selection = window.getSelection()
+          if (selection && selection.rangeCount > 0) {
+            range = selection.getRangeAt(0).cloneRange()
+            source = sourceOfNode(range.startContainer)
+            if (text === '') text = selection.toString()
+          }
+        } catch {
+          // a source label is optional context
+        }
+        try { props.dismiss?.() } catch { /* already closed */ }
+        try { props.clearSelection?.() } catch { /* nothing left to clear */ }
+        const trimmed = text.trim().slice(0, 8000)
+        if (trimmed === '') return
+        openSideAsk({ quote: trimmed, source, sessionId: props.sessionId })
+        if (range) markQuoted(range, source, 'panel')
       }
-
       return h(
-        'div',
+        'button',
         {
-          className: 'sm-selbar',
-          style: { left: `${Math.round(bar.left)}px`, top: `${Math.round(bar.top)}px` },
-          role: 'toolbar',
-          onMouseDown: (event) => event.preventDefault(),
+          type: 'button',
+          className: 'sm-selAction',
+          title: t('ask.open'),
+          onPointerDown: (event) => event.preventDefault(),
+          onClick: ask,
         },
-        h(
-          'button',
-          {
-            type: 'button',
-            className: 'sm-selbarBtn',
-            title: t('quote.whole'),
-            onClick: () => {
-              const { text, range, source } = bar
-              const payload = appendQuoteToComposer(text, undefined, source)
-              dismiss()
-              if (!payload) openDialog({ kind: 'notice', text: t('quote.noComposer') })
-              else markQuoted(range, source, 'draft', payload)
-            },
-          },
-          icon('quote', 14),
-          h('span', null, t('quote.action')),
-        ),
-        h(
-          'button',
-          {
-            type: 'button',
-            className: 'sm-selbarBtn',
-            title: t('ask.open'),
-            onClick: () => {
-              const { text, range, source } = bar
-              dismiss()
-              openSideAsk({ quote: text, source })
-              markQuoted(range, source, 'panel')
-            },
-          },
-          icon('side', 14),
-          h('span', null, t('ask.action')),
-        ),
+        icon('side', 14),
+        h('span', null, t('ask.action')),
       )
     }
 
@@ -1366,6 +1202,7 @@ window.__ModuleLoader__.load({
       const [syncedAt, setSyncedAt] = React.useState(() => panelStateFor(props.sessionId).syncedAt ?? 0)
       const [busy, setBusy] = React.useState(false)
       const [error, setError] = React.useState(null)
+      const [confirmClear, setConfirmClear] = React.useState(false)
       // Which conversation this panel belongs to: the title of the Session it was
       // opened from, read from the same catalog the sidebar renders.
       const baseTitle = React.useMemo(() => {
@@ -1381,11 +1218,9 @@ window.__ModuleLoader__.load({
       const scrollRef = React.useRef(null)
       const threadRef = React.useRef([])
       const seenRequest = React.useRef(0)
-      /** The throwaway Session answering this panel (created on first send). */
-      const scratchRef = React.useRef('')
 
       // Each conversation keeps its own panel: switching away parks the thread and
-      // switching back brings it (and its scratch Session) back.
+      // switching back brings it back. Nothing in this store is persisted.
       const panelKey = props.sessionId
       React.useEffect(() => {
         if (busy) return
@@ -1396,7 +1231,6 @@ window.__ModuleLoader__.load({
         setQuoteSource(saved.quoteSource)
         setBranchAt(saved.branchAt ?? 0)
         setSyncedAt(saved.syncedAt ?? 0)
-        scratchRef.current = saved.scratchId
         setError(null)
       }, [panelKey])
 
@@ -1414,31 +1248,13 @@ window.__ModuleLoader__.load({
         rememberPanel(panelKey, { quote, quoteSource })
       }, [quote, quoteSource, panelKey])
 
-      // Take the snapshot when the panel appears, not when the first question is
-      // sent: the header can then show which moment this thread branched from,
-      // and the first send does not have to wait for a session to be built.
+      // Stamp when this panel first appeared so its header can still say which
+      // moment the thread started from. No Host session is created for it.
       React.useEffect(() => {
-        if (!panelKey) return undefined
-        if (panelStateFor(panelKey).scratchId) return undefined
-        let cancelled = false
-        void (async () => {
-          try {
-            const id = await openScratch(panelKey)
-            if (cancelled) {
-              void closeScratch(id)
-              return
-            }
-            const seededAt = Date.now()
-            scratchRef.current = id
-            setBranchAt(seededAt)
-            rememberPanel(panelKey, { scratchId: id, branchAt: seededAt })
-          } catch {
-            // the first send retries and falls back to the lightweight channel
-          }
-        })()
-        return () => {
-          cancelled = true
-        }
+        if (!panelKey || panelStateFor(panelKey).branchAt) return
+        const openedAt = Date.now()
+        setBranchAt(openedAt)
+        rememberPanel(panelKey, { branchAt: openedAt })
       }, [panelKey])
 
       const stop = React.useCallback(() => {
@@ -1446,43 +1262,54 @@ window.__ModuleLoader__.load({
           abortRef.current.abort()
           abortRef.current = null
         }
-        // Aborting the fetch only closes the browser side; the scratch Session keeps
-        // working until its turn is cancelled on the Host.
-        if (scratchRef.current !== '') void cancelScratch(scratchRef.current)
+        // The Host watches the response stream and aborts the model call when
+        // this fetch is closed, so there is no background session left running.
         setBusy(false)
       }, [])
 
       React.useEffect(() => {
-        // Every open (a fresh selection, or the sidebar entry) publishes a request;
-        // a new nonce starts a new thread in the same tab.
+        if (!confirmClear) return undefined
+        const timer = setTimeout(() => setConfirmClear(false), 3000)
+        return () => clearTimeout(timer)
+      }, [confirmClear])
+
+      const clearThread = () => {
+        setConfirmClear(false)
+        stop()
+        setThread([])
+        setError(null)
+        setQuote('')
+        setQuoteSource('')
+        clearMarks('panel')
+      }
+
+      React.useEffect(() => {
+        // Every selection publishes a request. A new quote joins the existing
+        // thread as the quote for the NEXT question; it never wipes the thread
+        // or aborts an answer already in flight.
         if (!request || request.nonce === seenRequest.current) return
         // Every Session owns its own temp-ask tab, so a request aimed at another
         // conversation must be left for that conversation's panel.
         if (request.sessionId && props.sessionId && request.sessionId !== props.sessionId) return
         seenRequest.current = request.nonce
-        if (abortRef.current) abortRef.current.abort()
-        abortRef.current = null
-        setBusy(false)
         setError(null)
-        setThread([])
-        setDraft('')
         setQuote(request.quote || '')
         setQuoteSource(request.sourceLabel || '')
         if (request.sessionId) setSessionId(request.sessionId)
-        // Consume the request: a panel reopened later must start blank.
+        if (!panelStateFor(panelKey).branchAt) {
+          const openedAt = Date.now()
+          setBranchAt(openedAt)
+          setSyncedAt(openedAt)
+          rememberPanel(panelKey, { branchAt: openedAt, syncedAt: openedAt })
+        }
         sideAsk.set({ request: null })
       }, [request])
 
       React.useEffect(() => () => {
         if (abortRef.current) abortRef.current.abort()
         clearMarks('panel')
-        // Closing the panel ends the throwaway Session: dispose it and drop its log.
-        if (scratchRef.current !== '') {
-          void closeScratch(scratchRef.current)
-          scratchRef.current = ''
-        }
-        // Closing the tab is the documented "these questions are gone" — only a
-        // session switch parks a thread, an explicit close discards it.
+        // A session switch parks a thread; an explicit tab close discards it.
+        // No session or log existed for it in the first place.
         panelMemory.delete(panelKey)
       }, [])
 
@@ -1522,55 +1349,20 @@ window.__ModuleLoader__.load({
           })
         }
         const onDelta = (delta) => patchLast((last) => ({ text: last.text + delta }))
-        const onReasoning = (delta) => patchLast((last) => ({ reasoning: `${last.reasoning ?? ''}${delta}` }))
-        // A failed model attempt is retried server-side; the panel must drop what the
-        // dead attempt had already printed instead of concatenating the retry onto it.
-        const onReset = () => patchLast(() => ({ text: '', reasoning: '' }))
-        // How far the panel's background now reaches in the main conversation.
-        const onSync = (time) => {
-          if (Number.isFinite(time) && time > 0) setSyncedAt(time)
-        }
         try {
-          // Prefer a throwaway Session (real tools, same cwd, deleted on close);
-          // fall back to the lightweight one-shot call when it cannot be created.
-          let usedScratch = false
-          try {
-            if (scratchRef.current === '') {
-              scratchRef.current = await openScratch(sessionId)
-              // The scratch Session belongs to this conversation's panel, so a later
-              // switch back must reuse it instead of opening a second one.
-              const seededAt = Date.now()
-              setBranchAt(seededAt)
-              rememberPanel(panelKey, { scratchId: scratchRef.current, branchAt: seededAt })
-            }
-            await askScratch({
-              scratchId: scratchRef.current,
-              sessionId,
-              quote,
-              quoteSource,
-              question,
-              signal: controller.signal,
-              onDelta,
-              onReasoning,
-              onReset,
-              onSync,
-            })
-            usedScratch = true
-          } catch (scratchFailure) {
-            if (scratchFailure?.name === 'AbortError') throw scratchFailure
-            scratchRef.current = ''
-          }
-          if (!usedScratch) {
-            await streamSideAsk({
-              sessionId,
-              quote,
-              quoteSource,
-              question,
-              thread: history,
-              signal: controller.signal,
-              onDelta,
-            })
-          }
+          // The Host answers with a plain model stream: no DSH Agent or Session
+          // is created, so there is no tool surface to leak and nothing to delete
+          // on disk. The whole QA thread lives only in this module's memory.
+          await streamSideAsk({
+            sessionId,
+            quote,
+            quoteSource,
+            question,
+            thread: history,
+            signal: controller.signal,
+            onDelta,
+          })
+          setSyncedAt(Date.now())
         } catch (failure) {
           // Whatever ended it, an assistant bubble that never got any text would sit
           // there saying "正在思考…" forever — drop it instead.
@@ -1585,6 +1377,9 @@ window.__ModuleLoader__.load({
           if (failure?.name === 'AbortError' || controller.signal.aborted) {
             dropEmpty()
           } else {
+            // Put the question back so the send button is a one-click retry,
+            // unless the user has already started typing the next question.
+            setDraft((current) => (current.trim() === '' ? question : current))
             setError(String(failure?.message ?? failure))
             dropEmpty()
           }
@@ -1624,23 +1419,30 @@ window.__ModuleLoader__.load({
             ),
             h('div', { className: 'sm-panelSub' }, t('ask.ephemeral')),
           ),
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'sm-iconBtn',
-              title: t('ask.clear'),
-              onClick: () => {
-                stop()
-                setThread([])
-                setError(null)
-                setQuote('')
-                setQuoteSource('')
-                clearMarks('panel')
-              },
-            },
-            icon('trash', 15),
-          ),
+          thread.length > 0
+            ? (confirmClear
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'sm-clearConfirm',
+                      title: t('ask.clearConfirm'),
+                      onClick: clearThread,
+                    },
+                    t('ask.clearConfirm'),
+                  )
+                : h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'sm-iconBtn',
+                      title: t('ask.clear'),
+                      'aria-label': t('ask.clear'),
+                      onClick: () => setConfirmClear(true),
+                    },
+                    icon('trash', 15),
+                  ))
+            : null,
         ),
         h(
           'div',
@@ -1690,6 +1492,7 @@ window.__ModuleLoader__.load({
                       type: 'button',
                       className: 'sm-quoteChipClear',
                       title: t('ask.clearQuote'),
+                      'aria-label': t('ask.clearQuote'),
                       onClick: () => {
                         setQuote('')
                         setQuoteSource('')
@@ -1708,12 +1511,12 @@ window.__ModuleLoader__.load({
               className: 'sm-panelInput',
               value: draft,
               rows: 1,
-              placeholder: t('ask.placeholderShort'),
+              placeholder: t('ask.placeholder'),
               onChange: (event) => setDraft(event.target.value),
               onKeyDown,
             }),
             busy
-              ? h('button', { type: 'button', className: 'sm-stopBtn', title: t('ask.stop'), onClick: stop }, icon('stop', 14))
+              ? h('button', { type: 'button', className: 'sm-stopBtn', title: t('ask.stop'), 'aria-label': t('ask.stop'), onClick: stop }, icon('stop', 14))
               : h(
                   'button',
                   {
@@ -1761,31 +1564,70 @@ window.__ModuleLoader__.load({
 
     // ------------------------------------------------------------------ dialogs
 
-    function DialogShell({ children, onClose, width }) {
+    function DialogShell({ children, onClose, width, label }) {
+      const dialogRef = React.useRef(null)
+      const closeRef = React.useRef(onClose)
+      closeRef.current = onClose
       React.useEffect(() => {
+        const dialog = dialogRef.current
+        if (!dialog) return undefined
+        const previous = document.activeElement
+        const items = () => Array.from(dialog.querySelectorAll(
+          'button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])',
+        )).filter((item) => item.offsetWidth > 0 || item.offsetHeight > 0)
+        dialog.focus()
         const onKey = (event) => {
-          if (event.key === 'Escape') onClose()
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            event.stopPropagation()
+            closeRef.current()
+            return
+          }
+          if (event.key !== 'Tab') return
+          const list = items()
+          if (list.length === 0) {
+            event.preventDefault()
+            dialog.focus()
+            return
+          }
+          const first = list[0]
+          const last = list[list.length - 1]
+          const active = document.activeElement
+          if (event.shiftKey && (active === first || active === dialog || !dialog.contains(active))) {
+            event.preventDefault()
+            last.focus()
+          } else if (!event.shiftKey && (active === last || active === dialog || !dialog.contains(active))) {
+            event.preventDefault()
+            first.focus()
+          }
         }
-        document.addEventListener('keydown', onKey)
-        return () => document.removeEventListener('keydown', onKey)
-      }, [onClose])
+        document.addEventListener('keydown', onKey, true)
+        return () => {
+          document.removeEventListener('keydown', onKey, true)
+          if (previous && typeof previous.focus === 'function' && previous.isConnected) previous.focus()
+        }
+      }, [])
       return h(
         'div',
-        { className: 'sm-mask', onMouseDown: (event) => { if (event.target === event.currentTarget) onClose() } },
-        h('div', { className: 'sm-dialog', style: width ? { width } : undefined, role: 'dialog', 'aria-modal': true }, children),
+        { className: 'sm-mask', onMouseDown: (event) => { if (event.target === event.currentTarget) closeRef.current() } },
+        h('div', {
+          ref: dialogRef,
+          className: 'sm-dialog',
+          style: width ? { width } : undefined,
+          role: 'dialog',
+          'aria-modal': true,
+          'aria-label': label,
+          tabIndex: -1,
+        }, children),
       )
     }
 
     function VersionDialog({ dialog }) {
       const [busy, setBusy] = React.useState(false)
       const [error, setError] = React.useState(null)
-      // Overwriting hides the original somewhere; whether it goes to Archived is
-      // the user's call, and the answer sticks for next time.
-      const [archiveOld, setArchiveOld] = React.useState(readArchivePreference)
-      const changeArchive = (next) => {
-        setArchiveOld(next)
-        writeArchivePreference(next)
-      }
+      // Default to Archive on every open. Choosing permanent deletion is a
+      // one-dialog decision, never a sticky destructive preference.
+      const [archiveOld, setArchiveOld] = React.useState(true)
 
       const run = async (overwrite) => {
         if (busy) return
@@ -1793,6 +1635,7 @@ window.__ModuleLoader__.load({
         setError(null)
         let archiveError = null
         let droppedError = false
+        let deletionDeferred = false
         try {
           // Read the images back before forking: a failed read must not leave a
           // half-built branch behind, and dropping an image silently is worse.
@@ -1814,25 +1657,39 @@ window.__ModuleLoader__.load({
           if (overwrite) {
             // Rewinding a conversation is a fork at that boundary in this host, so
             // the old one has to go somewhere: Archived hides it but keeps it
-            // recoverable, and unchecked drops it for good (archive first, because
-            // the delete route only touches archived sessions).
-            try {
-              await ctx.workspaces.archiveSession(dialog.sessionId)
-            } catch (failure) {
-              archiveError = String(failure?.message ?? failure)
-            }
-            if (archiveError === null && !archiveOld) {
+            // recoverable. When deleting is chosen, the Host archives it and
+            // either removes it now or queues it for the next startup.
+            if (archiveOld) {
               try {
-                await postJson('/delete', { sessionId: dialog.sessionId })
-                await ctx.sessions.refresh()
+                await ctx.workspaces.archiveSession(dialog.sessionId, { stopActivity: true })
+              } catch (failure) {
+                archiveError = String(failure?.message ?? failure)
+              }
+            } else {
+              try {
+                const result = await postJson('/delete', { sessionId: dialog.sessionId })
+                deletionDeferred = result?.deferred === true
+                try {
+                  await ctx.sessions.refresh()
+                } catch {
+                  // the catalog refresh is best effort
+                }
               } catch {
                 droppedError = true
+                // The overwrite already created and opened the new version.
+                // Keep the original out of the active list if archiving still works.
+                try {
+                  await ctx.workspaces.archiveSession(dialog.sessionId, { stopActivity: true })
+                } catch (archiveFailure) {
+                  archiveError = String(archiveFailure?.message ?? archiveFailure)
+                }
               }
             }
           }
           closeDialog()
-          if (archiveError) ui.set((state) => ({ ...state, notice: formatTemplate(t('version.failed'), { message: archiveError }) }))
+          if (archiveError) ui.set((state) => ({ ...state, notice: formatTemplate(t('version.archiveFailed'), { message: archiveError }) }))
           else if (droppedError) ui.set((state) => ({ ...state, notice: t('version.notDeleted') }))
+          else if (deletionDeferred) ui.set((state) => ({ ...state, notice: t('delete.deferred') }))
         } catch (failure) {
           setError(formatTemplate(t('version.failed'), { message: String(failure?.message ?? failure) }))
           setBusy(false)
@@ -1841,7 +1698,7 @@ window.__ModuleLoader__.load({
 
       return h(
         DialogShell,
-        { onClose: busy ? () => {} : closeDialog },
+        { onClose: busy ? () => {} : closeDialog, label: t('version.title') },
         h('div', { className: 'sm-dialogTitle' }, t('version.title')),
         h('div', { className: 'sm-dialogHint' }, t('version.hint')),
         h('div', { className: 'sm-choiceList' },
@@ -1861,7 +1718,7 @@ window.__ModuleLoader__.load({
                 type: 'checkbox',
                 checked: archiveOld,
                 disabled: busy,
-                onChange: (event) => changeArchive(event.target.checked),
+                onChange: (event) => setArchiveOld(event.target.checked),
               }),
               h('span', null, t('version.archiveOld')),
             ),
@@ -1891,32 +1748,18 @@ window.__ModuleLoader__.load({
         if (busy) return
         setBusy(true)
         setError(null)
-        // The Host only deletes archived Sessions, so a live one is archived on
-        // the way in — and put back if the delete is refused, leaving the list as
-        // it was instead of quietly hiding a conversation.
-        const needsArchive = dialog.archived !== true
-        let archivedHere = false
         try {
-          if (needsArchive) {
-            await ctx.workspaces.archiveSession(dialog.sessionId)
-            archivedHere = true
-          }
-          await postJson('/delete', { sessionId: dialog.sessionId })
+          // The Host owns the whole operation: archive, guarded removal, and
+          // the pending-delete queue for a session still held by this process.
+          const result = await postJson('/delete', { sessionId: dialog.sessionId })
           closeDialog()
+          if (result?.deferred) ui.set((state) => ({ ...state, notice: t('delete.deferred') }))
           try {
             await ctx.sessions.refresh()
           } catch {
             // the catalog refresh is best effort
           }
         } catch (failure) {
-          if (archivedHere) {
-            try {
-              await ctx.workspaces.unarchiveSession(dialog.sessionId)
-              await ctx.sessions.refresh()
-            } catch {
-              // leaving it archived is the safer failure
-            }
-          }
           setError(formatTemplate(t('delete.failed'), { message: String(failure?.message ?? failure) }))
           setBusy(false)
         }
@@ -1924,7 +1767,7 @@ window.__ModuleLoader__.load({
 
       return h(
         DialogShell,
-        { onClose: busy ? () => {} : closeDialog, width: 460 },
+        { onClose: busy ? () => {} : closeDialog, width: 460, label: t('delete.title') },
         h('div', { className: 'sm-dialogTitle' }, t('delete.title')),
         h('div', { className: 'sm-dialogHint' }, t('delete.body')),
         dialog.archived === false ? h('div', { className: 'sm-dialogHint sm-dialogHintSmall' }, t('delete.archiveFirst')) : null,
@@ -1944,7 +1787,7 @@ window.__ModuleLoader__.load({
     function NoticeDialog({ dialog }) {
       return h(
         DialogShell,
-        { onClose: closeDialog, width: 380 },
+        { onClose: closeDialog, width: 380, label: dialog.text },
         h('div', { className: 'sm-dialogHint' }, dialog.text),
         h(
           'div',
@@ -1971,10 +1814,9 @@ window.__ModuleLoader__.load({
       return h(
         React.Fragment,
         null,
-        h(SelectionBar),
         h(QuotedHighlights),
         node,
-        state.notice ? h('div', { className: 'sm-toast' }, state.notice) : null,
+        state.notice ? h('div', { className: 'sm-toast', role: 'status', 'aria-live': 'polite' }, state.notice) : null,
       )
     }
 
@@ -2144,6 +1986,7 @@ window.__ModuleLoader__.load({
 .sm-foot{display:flex;align-items:center;gap:8px;height:28px}
 .sm-actions{display:flex;align-items:center;gap:8px;height:28px;opacity:0;transition:opacity 80ms}
 .sm-userRow:hover .sm-actions,.sm-actions:focus-within{opacity:1}
+@media (hover:none){.sm-actions{opacity:1}}
 .sm-actionBtn{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 7px;border:0;border-radius:var(--dsw-radius-sm,6px);background:transparent;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));font:inherit;font-size:12px;line-height:1;cursor:pointer;transition:background .1s,color .1s}
 .sm-actionBtn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.05));color:var(--dsw-alias-label-primary)}
 .sm-actionBtn svg{width:13px;height:13px}
@@ -2158,19 +2001,19 @@ window.__ModuleLoader__.load({
 .sm-inlineQuotes{display:flex;flex-wrap:wrap;gap:4px;min-width:0;font-size:13px;line-height:1.65}
 .sm-inlineError{font-size:12px;color:var(--dsw-alias-state-error-primary,#d33)}
 .sm-inlineFoot{display:flex;align-items:center;justify-content:flex-end;gap:8px}
+.sm-inlineHint{margin-right:auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-secondary);font-size:12px}
 .sm-smallBtn{height:28px;padding:0 14px;font-size:12.5px}
 
-.sm-selbar{position:fixed;z-index:70;display:flex;align-items:center;gap:2px;padding:4px;border-radius:12px;background:var(--dsw-alias-bg-overlay,var(--dsw-alias-bg-base));border:1px solid var(--dsw-alias-border-l1,transparent);box-shadow:0 8px 28px rgba(0,0,0,.16);font:inherit}
-.sm-selbarBtn{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 10px;border:0;border-radius:8px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;cursor:pointer;white-space:nowrap;transition:background .1s}
-.sm-selbarBtn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.05))}
-.sm-selbarBtn svg{width:14px;height:14px}
+.sm-selAction{display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border:0;border-radius:0;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;line-height:1.4;white-space:nowrap;cursor:pointer}
+.sm-selAction:hover,.sm-selAction:focus-visible{background:var(--dsw-alias-button-floating-hover,var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08)))}
+.sm-selAction svg{width:14px;height:14px}
 
-.sm-mask{position:fixed;inset:0;z-index:90;display:grid;place-items:center;background:rgba(15,17,21,.34);backdrop-filter:blur(1px);padding:24px}
-.sm-dialog{width:min(560px,94vw);max-height:88vh;overflow:auto;background:var(--dsw-alias-bg-overlay,var(--dsw-alias-bg-base));color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l1,transparent);border-radius:16px;padding:20px 22px 18px;box-shadow:0 24px 60px rgba(0,0,0,.24);font-size:14px;line-height:1.6}
+.sm-mask{position:fixed;inset:0;z-index:90;display:grid;place-items:center;background:var(--dsw-alias-bg-mask-1,rgba(15,17,21,.42));backdrop-filter:blur(1px);padding:24px}
+.sm-dialog{width:min(560px,94vw);max-height:88vh;overflow:auto;background:var(--dsw-alias-bg-layer-2,var(--dsw-alias-bg-base));color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l1,transparent));border-radius:16px;padding:20px 22px 18px;box-shadow:var(--dsw-elevation-prominent,0 24px 60px rgba(0,0,0,.3));font-size:14px;line-height:1.6}
 .sm-dialogTitle{font-size:16px;font-weight:600;margin-bottom:6px}
 .sm-dialogHint{color:var(--dsw-alias-label-secondary);font-size:13px;margin-bottom:12px}
-.sm-dialogHintSmall{font-size:12px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));margin:10px 0 0}
-.sm-dialogNote{margin:2px 0 12px;padding:8px 10px;border-radius:8px;background:var(--dsw-alias-bg-layer-2,var(--dsw-alias-bg-layer-1,rgba(0,0,0,.04)));font-size:13px;color:var(--dsw-alias-label-secondary);word-break:break-all}
+.sm-dialogHintSmall{font-size:12px;color:var(--dsw-alias-label-secondary);margin:10px 0 0}
+.sm-dialogNote{margin:2px 0 12px;padding:8px 10px;border-radius:8px;border:1px solid var(--dsw-alias-border-l1,transparent);background:var(--dsw-alias-bg-base);font-size:13px;color:var(--dsw-alias-label-secondary);word-break:break-all}
 .sm-dialogInput{box-sizing:border-box;width:100%;resize:vertical;min-height:120px;padding:10px 12px;border-radius:10px;border:1px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l1,#d0d3d9));background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:1.6}
 .sm-dialogInput:focus{outline:2px solid var(--dsw-alias-brand-primary,#4d6bfe);outline-offset:1px}
 .sm-dialogError{margin-top:10px;color:var(--dsw-alias-state-error-primary,#d33);font-size:13px}
@@ -2188,12 +2031,15 @@ window.__ModuleLoader__.load({
 .sm-choiceTitle{font-size:14px;font-weight:600}
 .sm-choiceDesc{font-size:12.5px;color:var(--dsw-alias-label-secondary)}
 .sm-ghostBtn,.sm-primaryBtn,.sm-dangerBtn{display:inline-flex;align-items:center;gap:6px;height:34px;padding:0 16px;border-radius:9px;font:inherit;font-size:13px;cursor:pointer;border:1px solid transparent;transition:opacity .12s,background .12s}
-.sm-ghostBtn{background:transparent;border-color:var(--dsw-alias-border-l1,#d6d9df);color:var(--dsw-alias-label-primary)}
+.sm-ghostBtn{background:transparent;border-color:var(--dsw-alias-border-l2,#d6d9df);color:var(--dsw-alias-label-primary)}
 .sm-ghostBtn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.05))}
-.sm-primaryBtn{background:var(--dsw-alias-brand-primary,#4d6bfe);color:#fff}
+.sm-primaryBtn{background:var(--dsw-alias-brand-primary,#4d6bfe);color:var(--dsw-alias-bg-base,#fff)}
+.sm-primaryBtn:hover:not(:disabled){filter:brightness(.92)}
 .sm-primaryBtn:disabled{opacity:.45;cursor:default}
-.sm-dangerBtn{background:var(--dsw-alias-state-error-primary,#d33);color:#fff}
-.sm-toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:95;padding:10px 16px;border-radius:10px;background:var(--dsw-alias-bg-overlay,var(--dsw-alias-bg-base));border:1px solid var(--dsw-alias-border-l1,transparent);box-shadow:0 10px 30px rgba(0,0,0,.18);font-size:13px;color:var(--dsw-alias-label-primary)}
+.sm-dangerBtn{background:transparent;border-color:var(--dsw-alias-state-error-primary,#d33);color:var(--dsw-alias-state-error-primary,#d33)}
+.sm-dangerBtn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover-danger,rgba(236,19,19,.08))}
+.sm-dangerBtn:disabled{opacity:.45;cursor:default}
+.sm-toast{position:fixed;left:50%;bottom:112px;transform:translateX(-50%);z-index:95;max-width:min(720px,90vw);padding:10px 16px;border-radius:10px;background:var(--dsw-alias-bg-layer-2,var(--dsw-alias-bg-base));border:1px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l1,transparent));box-shadow:var(--dsw-elevation-prominent,0 10px 30px rgba(0,0,0,.24));font-size:13px;color:var(--dsw-alias-label-primary);text-align:center;pointer-events:none}
 
 ::highlight(sm-quoted){background-color:rgba(59,91,219,.16);color:inherit}
 
@@ -2205,14 +2051,16 @@ window.__ModuleLoader__.load({
 .sm-panelBase{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 8px;border-radius:999px;background:var(--dsw-alias-bg-layer-2,rgba(0,0,0,.05));color:var(--dsw-alias-label-secondary);font-size:11.5px;line-height:1.7}
 .sm-panelAt{flex:none;padding:1px 8px;border-radius:999px;background:transparent;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));font-size:11.5px;line-height:1.7;white-space:nowrap}
 .sm-panelSub{font-size:11.5px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));margin-top:2px}
-.sm-iconBtn{display:grid;place-items:center;width:26px;height:26px;border:0;border-radius:7px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;flex:none}
+.sm-iconBtn{display:grid;place-items:center;width:30px;height:30px;border:0;border-radius:7px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;flex:none}
 .sm-iconBtn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.05));color:var(--dsw-alias-label-primary)}
+.sm-clearConfirm{flex:none;height:28px;padding:0 9px;border:1px solid var(--dsw-alias-state-error-primary,#d33);border-radius:7px;background:transparent;color:var(--dsw-alias-state-error-primary,#d33);font:inherit;font-size:12px;white-space:nowrap;cursor:pointer}
+.sm-clearConfirm:hover{background:var(--dsw-alias-interactive-bg-hover-danger,rgba(236,19,19,.08))}
 .sm-quoteRow{display:flex;min-width:0}
 .sm-quoteChip{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:100%;padding:1px 3px 1px 6px;border-radius:var(--dsw-radius-sm,6px);background:var(--dsw-alias-state-business-tertiary,rgba(59,91,219,.12));color:var(--dsw-alias-state-business-primary,#3b5bdb);font-size:13px;line-height:1.65}
 .sm-quoteChip>svg{flex:none;width:12px;height:12px;opacity:.85}
 .sm-quoteChipLabel{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sm-quoteChipClear{display:grid;place-items:center;flex:none;width:16px;height:16px;padding:0;border:0;border-radius:4px;background:transparent;color:inherit;cursor:pointer;opacity:.6}
-.sm-quoteChipClear:hover{opacity:1;background:rgba(0,0,0,.08)}
+.sm-quoteChipClear{display:grid;place-items:center;flex:none;width:22px;height:22px;padding:0;border:0;border-radius:4px;background:transparent;color:inherit;cursor:pointer;opacity:.75}
+.sm-quoteChipClear:hover{opacity:1;background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.08))}
 .sm-quoteChipClear svg{width:10px;height:10px}
 .sm-ownBubble{max-width:100%;padding:10px 16px;border-radius:var(--dsw-radius-xl,18px);background:var(--dsw-specific-bubble,var(--dsw-alias-bg-layer-2,rgba(0,0,0,.05)));color:var(--dsw-alias-label-primary);font-size:var(--dsh-content-font-size,14px);line-height:calc(22px + var(--dsh-content-font-delta,0px));white-space:pre-wrap;word-break:break-word}
 .sm-ownText{white-space:pre-wrap}
@@ -2308,10 +2156,29 @@ window.__ModuleLoader__.load({
 
         // user-message edit / quote
         context.slots.inject('conversation.chat.node', () =>
-          context.slots.register({ name: 'conversation.chat.node', key: 'user', locale: NS, priority: -100 }, UserNodeView),
+          context.slots.register({
+            name: 'conversation.chat.node',
+            key: 'user',
+            locale: NS,
+            priority: -100,
+            children: {
+              'conversation.chat.user.before': { kind: 'chain', scope: 'session' },
+              'conversation.chat.user-actions': { kind: 'list', scope: 'session' },
+            },
+          }, UserNodeView),
         )
 
-        // composer bridge + selection toolbar + dialogs
+        // The secondary entry beside DSH's native "Quote text" selection action.
+        context.slots.inject('conversation.chat.selection-actions', () =>
+          context.slots.register({
+            name: 'conversation.chat.selection-actions',
+            id: 'session-manager-ask',
+            order: 20,
+            locale: NS,
+          }, SelectionAskAction),
+        )
+
+        // composer bridge + dialogs
         context.slots.inject('conversation.composer.dock', () =>
           context.slots.register({ name: 'conversation.composer.dock', id: 'session-manager-composer-bridge', order: 800 }, ComposerBridge),
         )
