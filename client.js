@@ -32,6 +32,7 @@ window.__ModuleLoader__.load({
       'edit.empty': '内容不能为空。',
       'edit.imageFailed': '有 {count} 个附件读不出来，这次先不提交，免得丢附件。',
       'edit.shortcut': 'Ctrl/⌘ + Enter 发送 · Esc 取消',
+      'edit.quoteHint': '删掉对应的【引用 N】占位符即可去掉该引用',
       'version.title': '选择版本处理方式',
       'version.hint': '编辑后的提问会替换这条消息，并从它重新开始。原会话里这条消息之后的内容不会进入新版本。',
       'version.overwrite': '覆盖当前版本',
@@ -94,6 +95,7 @@ window.__ModuleLoader__.load({
       'edit.empty': 'The message cannot be empty.',
       'edit.imageFailed': '{count} attachment(s) could not be read, so nothing was submitted — nothing was lost.',
       'edit.shortcut': 'Ctrl/⌘ + Enter to send · Esc to cancel',
+      'edit.quoteHint': 'Delete a 【引用 N】 placeholder to drop that quote from the message',
       'version.title': 'Choose how to keep this version',
       'version.hint': 'The edited message replaces this one and the conversation continues from it. Messages after it are not carried over.',
       'version.overwrite': 'Overwrite this version',
@@ -237,6 +239,18 @@ window.__ModuleLoader__.load({
         'turn-process': '过程输出',
         command: '命令',
         context: '注入的上下文',
+        'turn-trigger': '回合触发',
+        'system-prompt': '系统提示',
+        'model-retry': '重试',
+        'compaction': '压缩摘要',
+        'manual-compaction': '手动压缩',
+        'inherited-history': '继承历史',
+        'turn-error': '错误',
+        'turn-max-tokens': '输出上限',
+        'turn-tail': '回合结束',
+        'workflow-run': '工作流',
+        'question-reply': '问题回复',
+        'command-input': '命令输入',
       }
       const role = kind && Object.hasOwn(roles, kind) ? roles[kind] : null
       if (!Number.isFinite(turn) && role === null) return undefined
@@ -365,7 +379,30 @@ window.__ModuleLoader__.load({
       map[id] = text
       const ids = Object.keys(map)
       if (ids.length > QUOTE_LIMIT) {
-        for (const stale of ids.slice(0, ids.length - QUOTE_LIMIT)) delete map[stale]
+        // Prefer evicting quotes the active composer draft no longer carries: a
+        // chip that is still in the draft must keep resolving at send time.
+        let activeDraft = ''
+        try {
+          const active = composers.active
+          activeDraft = (active && composers.bySession.get(active)?.getDraft?.()) || ''
+        } catch {
+          activeDraft = ''
+        }
+        let excess = ids.length - QUOTE_LIMIT
+        for (const key of ids) {
+          if (excess <= 0) break
+          if (key !== id && !activeDraft.includes(map[key])) {
+            delete map[key]
+            excess -= 1
+          }
+        }
+        for (const key of ids) {
+          if (excess <= 0) break
+          if (key !== id && key in map) {
+            delete map[key]
+            excess -= 1
+          }
+        }
       }
       writeQuoteMap(map)
     }
@@ -373,7 +410,10 @@ window.__ModuleLoader__.load({
     /** Codec: chip ref → the blockquote the model receives. */
     function quoteTextOf(ref) {
       const value = readQuoteMap()[ref]
-      return typeof value === 'string' ? value : `[引用的文字已失效：${ref}]`
+      if (typeof value === 'string') return value
+      // Missing (evicted, or storage cleared): fail the send rather than
+      // silently sending a placeholder sentence in place of the quote.
+      throw new Error(`这条引用已失效（${ref}），请删掉引用胶囊后重新引用。`)
     }
 
     /**
@@ -559,9 +599,13 @@ window.__ModuleLoader__.load({
         else if (token.startsWith('*')) nodes.push(h('em', { key }, token.slice(1, -1)))
         else {
           const link = /^\[([^\]]+)\]\(([^)\s]+)\)$/u.exec(token)
+          // Model output is untrusted text: only open real web/mail targets.
+          // React already blocks javascript:, but data:/file:/vbscript: would pass.
+          const href = link ? link[2] : ''
+          const safe = /^(?:https?:\/\/|mailto:)/iu.test(href)
           nodes.push(
-            link
-              ? h('a', { key, href: link[2], target: '_blank', rel: 'noreferrer noopener' }, link[1])
+            link && safe
+              ? h('a', { key, href, target: '_blank', rel: 'noreferrer noopener' }, link[1])
               : token,
           )
         }
@@ -851,11 +895,11 @@ window.__ModuleLoader__.load({
         return found
       }, [initial])
 
-      const tokenFor = (index) => {
-        const quote = quotes[index]
-        const head = quote.text.replace(/\s+/gu, ' ').slice(0, 16)
-        return `【引用 ${index + 1}：${head}${quote.text.length > 16 ? '…' : ''}】`
-      }
+      // The placeholder carries only its index: embedding text from the quote
+      // (which may contain `】`, newlines, or anything else) would corrupt the
+      // token and break the round-trip. The chip above the box already shows
+      // what the quote is.
+      const tokenFor = (index) => `【引用 ${index + 1}】`
 
       const editable = React.useMemo(() => {
         if (quotes.length === 0) return String(initial ?? '')
@@ -889,18 +933,16 @@ window.__ModuleLoader__.load({
       const restore = (draft) => {
         if (quotes.length === 0) return draft
         const used = new Set()
-        let next = draft.replace(/【引用\s*(\d+)[:：][^】]*】/gu, (match, number) => {
+        // A placeholder the user deleted means that quote is dropped from this
+        // edit (the chips above the box always show which quotes remain).
+        return draft.replace(/【引用\s*(\d+)\s*】/gu, (match, number) => {
           const index = Number(number) - 1
           const quote = quotes[index]
-          if (!quote || used.has(index)) return match
+          if (!quote) return match
+          if (used.has(index)) return '' // a duplicated placeholder adds no second copy
           used.add(index)
           return quote.raw
         })
-        // A quote whose placeholder was edited away still belongs to the message.
-        for (let index = 0; index < quotes.length; index += 1) {
-          if (!used.has(index)) next = `${quotes[index].raw}\n${next}`
-        }
-        return next
       }
 
       const submit = () => {
@@ -948,6 +990,7 @@ window.__ModuleLoader__.load({
         h('textarea', {
           ref: areaRef,
           className: 'sm-inlineInput',
+          'aria-label': t('edit.action'),
           value,
           rows: 1,
           onChange: (event) => {
@@ -969,7 +1012,7 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'sm-inlineFoot' },
-          h('span', { className: 'sm-inlineHint' }, t('edit.shortcut')),
+          h('span', { className: 'sm-inlineHint' }, quotes.length > 0 ? t('edit.quoteHint') : t('edit.shortcut')),
           h('button', { type: 'button', className: 'sm-ghostBtn sm-smallBtn', onClick: onCancel }, t('edit.cancel')),
           h('button', { type: 'button', className: 'sm-primaryBtn sm-smallBtn', onClick: submit }, t('edit.send')),
         ),
@@ -1574,6 +1617,7 @@ window.__ModuleLoader__.load({
             { className: 'sm-composeRow' },
             h('textarea', {
               className: 'sm-panelInput',
+              'aria-label': t('ask.placeholder'),
               value: draft,
               rows: 1,
               placeholder: t('ask.placeholder'),
@@ -1963,21 +2007,21 @@ window.__ModuleLoader__.load({
        * read at. Selecting transcript text always takes the DOM selection away, so
        * without this the caret is gone exactly when a quote is asked for.
        */
-      const caretRef = React.useRef({ at: null, rev: -1 })
+      const caretRef = React.useRef({ at: null, rev: -1, sessionId: null })
 
       React.useEffect(() => {
         const onSelectionChange = () => {
           if (!composerHasFocus() || typeof inputActions?.captureInsertion !== 'function') return
           try {
             const span = inputActions.captureInsertion()
-            if (span && Number.isFinite(span.start)) caretRef.current = { at: span.start, rev: span.draftRev }
+            if (span && Number.isFinite(span.start)) caretRef.current = { at: span.start, rev: span.draftRev, sessionId }
           } catch {
             // a selection read is advisory only
           }
         }
         document.addEventListener('selectionchange', onSelectionChange)
         return () => document.removeEventListener('selectionchange', onSelectionChange)
-      }, [inputActions])
+      }, [inputActions, sessionId])
 
       React.useEffect(() => {
         // A passage stays tinted only while the draft still carries its quote;
@@ -1988,6 +2032,10 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         if (!sessionId) return undefined
+        // `draftRev` is per composer shell and starts over at 0, so a remembered
+        // offset must also name the session it was read in — otherwise a quote
+        // in another conversation could be inserted at a stale position.
+        caretRef.current = { at: null, rev: -1, sessionId }
         const api = {
           sessionId,
           getDraft: () => draftRef.current,
@@ -2017,7 +2065,7 @@ window.__ModuleLoader__.load({
               const remembered = caretRef.current
               let at = end
               if (composerHasFocus()) at = capture.start
-              else if (remembered.at !== null && remembered.rev === rev) at = Math.min(remembered.at, end)
+              else if (remembered.at !== null && remembered.rev === rev && remembered.sessionId === sessionId) at = Math.min(remembered.at, end)
               at = Math.max(0, Math.min(at, end))
               const id = `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
               const payload = quotePayload(text, source, sessionId)
@@ -2036,7 +2084,7 @@ window.__ModuleLoader__.load({
                 ) === true
               // The insert moves the caret past the chip; forget the old offset so the
               // next quote appends after this one instead of reusing a stale position.
-              if (inserted) caretRef.current = { at: null, rev: -1 }
+              if (inserted) caretRef.current = { at: null, rev: -1, sessionId }
               return inserted
             } catch {
               return false
@@ -2055,7 +2103,7 @@ window.__ModuleLoader__.load({
               const remembered = caretRef.current
               let at = end
               if (composerHasFocus()) at = capture.start
-              else if (remembered.at !== null && remembered.rev === capture.draftRev) at = Math.min(remembered.at, end)
+              else if (remembered.at !== null && remembered.rev === capture.draftRev && remembered.sessionId === sessionId) at = Math.min(remembered.at, end)
               at = Math.max(0, Math.min(at, end))
               return inputActions.insertText(`${quotePayload(text, source, sessionId)}\n\n`, { start: at, end: at, draftRev: capture.draftRev }) === true
             } catch {

@@ -62,13 +62,30 @@ async function readJsonBody(req, limit = 4_000_000) {
   let size = 0
   for await (const chunk of req) {
     size += chunk.length
-    if (size > limit) throw new Error('request body too large')
+    if (size > limit) {
+      const error = new Error('request body too large')
+      error.code = 'BODY_TOO_LARGE'
+      throw error
+    }
     chunks.push(chunk)
   }
   if (chunks.length === 0) return {}
   const text = Buffer.concat(chunks).toString('utf8')
   if (text.trim() === '') return {}
-  return JSON.parse(text)
+  try {
+    return JSON.parse(text)
+  } catch {
+    const error = new Error('request body is not valid JSON')
+    error.code = 'BODY_INVALID_JSON'
+    throw error
+  }
+}
+
+/** HTTP status for a failed request-body read (413/400 instead of a blanket 500). */
+function bodyErrorStatus(error) {
+  if (error?.code === 'BODY_TOO_LARGE') return 413
+  if (error?.code === 'BODY_INVALID_JSON') return 400
+  return 500
 }
 
 function json(res, status, body) {
@@ -454,7 +471,7 @@ export function apply(ctx) {
               defaultModel: selection ? { provider: selection.provider, model: selection.model } : null,
               liveSessionIds: live.map((session) => session.id),
             })
-          })().catch((error) => json(res, 500, { ok: false, error: String(error?.message ?? error) }))
+          })().catch((error) => json(res, bodyErrorStatus(error), { ok: false, error: String(error?.message ?? error) }))
         },
       }),
     )
@@ -471,7 +488,7 @@ export function apply(ctx) {
             if (!validSessionId(sessionId)) return json(res, 400, { ok: false, error: 'sessionId 无效' })
             const result = await deleteSessionRequest(sessionId)
             return json(res, result.status, result.body)
-          })().catch((error) => json(res, 500, { ok: false, error: String(error?.message ?? error) }))
+          })().catch((error) => json(res, bodyErrorStatus(error), { ok: false, error: String(error?.message ?? error) }))
         },
       }),
     )
@@ -1005,9 +1022,20 @@ export function apply(ctx) {
                   emit('x', chunk.text)
                 } else if (chunk?.type === 'reasoning-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
                   emit('r', chunk.text)
-                } else if (chunk?.type === 'finish' && chunk.reason?.kind === 'error') {
-                  emit('e', `模型返回错误：${chunk.reason.failure?.message ?? 'unknown'}`)
-                  break
+                } else if (chunk?.type === 'finish') {
+                  const reason = chunk.reason
+                  if (reason?.kind === 'error') {
+                    emit('e', `模型返回错误：${reason.failure?.message ?? 'unknown'}`)
+                    break
+                  }
+                  if (reason?.kind === 'max-tokens') {
+                    emit('e', '回答达到输出上限，内容被截断；可以发送「继续」接着问。')
+                    break
+                  }
+                  if (reason?.kind === 'aborted' && !controller.signal.aborted) {
+                    emit('e', `模型请求被中止：${reason.failure?.message ?? 'unknown'}`)
+                    break
+                  }
                 }
               }
             } catch (error) {
@@ -1018,7 +1046,7 @@ export function apply(ctx) {
               if (!res.writableEnded) res.end()
             }
           })().catch((error) => {
-            if (!res.headersSent) json(res, 500, { ok: false, error: String(error?.message ?? error) })
+            if (!res.headersSent) json(res, bodyErrorStatus(error), { ok: false, error: String(error?.message ?? error) })
             else res.end()
           })
         },

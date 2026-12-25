@@ -108,7 +108,8 @@ function makeContext(service, liveAgents = new Map(), extras = {}) {
 async function post(routes, path, body) {
   const route = routes.get(path)
   assert.ok(route, `route ${path} is registered`)
-  const req = Readable.from([Buffer.from(JSON.stringify(body), 'utf8')])
+  const payload = typeof body === 'string' ? body : JSON.stringify(body)
+  const req = Readable.from([Buffer.from(payload, 'utf8')])
   req.method = 'POST'
   req.url = path
   req.headers = { 'content-type': 'application/json' }
@@ -488,6 +489,57 @@ test('side-ask streams live transcript context, drops injected context, skips du
   const failedFrames = failed.text.trim().split('\n').map((line) => JSON.parse(line))
   assert.deepEqual(failedFrames.map((frame) => frame.t), ['x', 'e'])
   assert.equal(failedFrames[1].d, '模型返回错误：额度不足')
+
+  // A max-tokens finish is a truncation, not a complete answer.
+  llm.stream = () => (async function* () {
+    yield { type: 'text-delta', text: '被截断的回答' }
+    yield { type: 'finish', reason: { kind: 'max-tokens' } }
+  })()
+  const truncated = await post(routes, '/dsh-session-manager/side-ask', {
+    sessionId: SESSION_A,
+    question: '长一点',
+    quote: '',
+    quoteSource: '',
+    thread: [],
+  })
+  const truncatedFrames = truncated.text.trim().split('\n').map((line) => JSON.parse(line))
+  assert.deepEqual(truncatedFrames.map((frame) => frame.t), ['x', 'e'])
+  assert.match(truncatedFrames[1].d, /输出上限/u)
+
+  // An abort the client did not ask for must be reported, not shown as complete.
+  llm.stream = () => (async function* () {
+    yield { type: 'text-delta', text: '半截' }
+    yield { type: 'finish', reason: { kind: 'aborted', failure: { message: '连接中断' } } }
+  })()
+  const aborted = await post(routes, '/dsh-session-manager/side-ask', {
+    sessionId: SESSION_A,
+    question: '继续',
+    quote: '',
+    quoteSource: '',
+    thread: [],
+  })
+  const abortedFrames = aborted.text.trim().split('\n').map((line) => JSON.parse(line))
+  assert.deepEqual(abortedFrames.map((frame) => frame.t), ['x', 'e'])
+  assert.match(abortedFrames[1].d, /被中止/u)
+})
+
+test('request-body failures answer 400 for bad JSON and 413 for an oversized body', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  const state = { archived: new Set(), members: new Set() }
+  const { routes } = makeContext(makeRegistry(state).service)
+
+  const badJson = await post(routes, '/dsh-session-manager/delete', '{not json')
+  assert.equal(badJson.status, 400)
+  assert.equal(badJson.body.ok, false)
+
+  const tooLarge = await post(routes, '/dsh-session-manager/delete', JSON.stringify({
+    sessionId: SESSION_A,
+    padding: 'x'.repeat(4_500_000),
+  }))
+  assert.equal(tooLarge.status, 413)
+  assert.equal(tooLarge.body.ok, false)
+  assert.deepEqual([...state.archived], [])
 })
 
 test('side-ask keeps inherited parent context on a live forked session', async () => {
