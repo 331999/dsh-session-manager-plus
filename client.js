@@ -64,8 +64,8 @@ window.__ModuleLoader__.load({
       'ask.thinking': '正在思考…',
       'ask.thinkingLabel': '思考',
       'ask.base': '基于「{title}」',
-      'ask.branchAt': '{time} 起',
-      'ask.branchAtHint': '从这个时间点的对话开始；之后主对话新增的回合，会在下一次提问时一起带上',
+      'ask.branchAt': '{time} 打开',
+      'ask.branchAtHint': '面板在这个时间点打开；之后主对话新增的回合，会在下一次提问时一起带上',
       'ask.syncedTo': '已跟进到 {time}',
       'ask.ephemeral': '不调用工具、不读文件；关掉标签页就消失，不创建会话、不写入磁盘。',
       'ask.noSession': '先在左侧打开一个会话。',
@@ -123,8 +123,8 @@ window.__ModuleLoader__.load({
       'ask.thinking': 'Thinking…',
       'ask.thinkingLabel': 'Thinking',
       'ask.base': 'Based on “{title}”',
-      'ask.branchAt': 'from {time}',
-      'ask.branchAtHint': 'The conversation from this moment on; turns added afterwards are handed over with the next question',
+      'ask.branchAt': 'opened {time}',
+      'ask.branchAtHint': 'The panel was opened at this time; turns added afterwards are handed over with the next question',
       'ask.syncedTo': 'caught up to {time}',
       'ask.ephemeral': 'No tools or file access; close this tab and the thread is gone — no session, no disk writes.',
       'ask.noSession': 'Open a conversation on the left first.',
@@ -2155,18 +2155,77 @@ window.__ModuleLoader__.load({
         }, 'session-manager-plus: quote codec')
 
         // user-message edit / quote
-        context.slots.inject('conversation.chat.node', () =>
-          context.slots.register({
-            name: 'conversation.chat.node',
-            key: 'user',
-            locale: NS,
-            priority: -100,
-            children: {
-              'conversation.chat.user.before': { kind: 'chain', scope: 'session' },
-              'conversation.chat.user-actions': { kind: 'list', scope: 'session' },
-            },
-          }, UserNodeView),
-        )
+        //
+        // The shipped chat entry for `conversation.chat.node` key `user` owns the
+        // `user.before` / `user-actions` child seats, and a slot child can be
+        // declared only once. Registering a second `user` entry with the same
+        // `children` table makes the slot core throw for whichever of the two
+        // lands second: once per page load as an uncaught error, and depending
+        // on load order either dropping the plugin's actions or aborting the
+        // rest of this apply. Take over the shipped entry's component in place
+        // instead — the same approach DSH's own rewind plugin uses for the
+        // steering row. The shipped entry keeps declaring its seats, so the
+        // seats stay alive and both registration orders are safe.
+        context.effect(() => {
+          const slots = context.slots
+          if (!slots || typeof slots.entries !== 'function' || typeof slots.subscribe !== 'function') return () => {}
+          const NODE_SLOT = 'conversation.chat.node'
+          const TAKEOVER_TICK = 'session-manager-plus:takeover-tick'
+          const taken = new Map()
+          let disposed = false
+
+          const takeOver = (entry) => {
+            if (!entry || taken.has(entry) || entry.component === UserNodeView) return false
+            if (entry.options?.key !== 'user' || (entry.options?.priority ?? 0) !== 0) return false
+            taken.set(entry, entry.component)
+            entry.component = UserNodeView
+            return true
+          }
+
+          // Mutating an entry's component does not mark the slot dirty; a
+          // register/dispose pair forces the renderer to read it again.
+          const touch = () => {
+            try {
+              const disposeTick = slots.register({ name: NODE_SLOT, key: TAKEOVER_TICK }, () => null)
+              disposeTick()
+            } catch {
+              // Slot not declared yet (or already gone): the next declaration
+              // change re-runs sync, which also touches.
+            }
+          }
+
+          const sync = () => {
+            if (disposed) return
+            let changed = false
+            try {
+              for (const entry of slots.entries(NODE_SLOT)) changed = takeOver(entry) || changed
+            } catch {
+              return
+            }
+            if (changed) touch()
+          }
+
+          sync()
+          const unsubscribe = slots.subscribe(NODE_SLOT, sync)
+          return () => {
+            disposed = true
+            try { unsubscribe() } catch { /* already disposed */ }
+            let restored = false
+            for (const [entry, original] of taken) {
+              if (entry.component === UserNodeView) {
+                entry.component = original
+                restored = true
+              }
+            }
+            taken.clear()
+            if (restored) {
+              try {
+                const disposeTick = slots.register({ name: NODE_SLOT, key: TAKEOVER_TICK }, () => null)
+                disposeTick()
+              } catch { /* slot may already be gone */ }
+            }
+          }
+        }, 'session-manager-plus: user node takeover')
 
         // The secondary entry beside DSH's native "Quote text" selection action.
         context.slots.inject('conversation.chat.selection-actions', () =>

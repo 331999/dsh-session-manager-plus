@@ -10,14 +10,21 @@
  * plain-JS Client plugin cannot declare generated Remote endpoints.
  */
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 
 export const name = 'dsh-session-manager-plus'
 
 const ROUTE_PREFIX = '/dsh-session-manager'
-const SESSION_ID = /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu
+// SessionId is a brand over an opaque string, not a UUID format: new sessions
+// use `session-<uuid>`, but older logs use bare UUIDs and importers create ids
+// such as `studymate-qa-<uuid>`. Those older/imported sessions are exactly the
+// ones that sit under "未分组", so a `session-`-only pattern made every delete
+// of an ungrouped row fail with "sessionId 无效". Accept any single path-safe
+// segment instead — no separators, no leading dot, no trailing dot/space —
+// so the id still cannot escape the storage root it is joined under.
+const SESSION_ID = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9_-])?$/u
 
 const SIDE_ASK_SYSTEM = [
   '你是 DeepSeek Harness 会话里的「侧边追问」助手。',
@@ -431,19 +438,29 @@ export function apply(ctx) {
 
     const PENDING_DELETE_LEDGER = 'session-manager-delete-pending.json'
     const TRASH_DIRECTORY = 'session-manager-trash'
+    const RECOVERY_MARKER = 'RECOVERY.txt'
     const deleting = new Set()
     let pendingDeleteQueue = Promise.resolve()
 
     async function readPendingDeletes(home) {
+      let text
       try {
-        const text = await readFile(join(home, PENDING_DELETE_LEDGER), 'utf8')
-        const parsed = JSON.parse(text)
-        return Array.isArray(parsed)
-          ? [...new Set(parsed.filter((id) => typeof id === 'string' && validSessionId(id)))]
-          : []
-      } catch {
-        return []
+        text = await readFile(join(home, PENDING_DELETE_LEDGER), 'utf8')
+      } catch (error) {
+        // A missing ledger is the normal empty state. Any other failure
+        // (EACCES, EIO) must not be read as "nothing queued": the next write
+        // would silently forget every id the unreadable file still held.
+        if (error?.code === 'ENOENT') return []
+        throw error
       }
+      let parsed
+      try {
+        parsed = JSON.parse(text)
+      } catch (error) {
+        throw new Error(`待删除队列 ${PENDING_DELETE_LEDGER} 不是合法 JSON：${String(error?.message ?? error)}`)
+      }
+      if (!Array.isArray(parsed)) throw new Error(`待删除队列 ${PENDING_DELETE_LEDGER} 不是数组。`)
+      return [...new Set(parsed.filter((id) => typeof id === 'string' && validSessionId(id)))]
     }
 
     async function writePendingDeletes(home, ids) {
@@ -499,6 +516,48 @@ export function apply(ctx) {
     }
 
     /**
+     * Keep a staging directory whose rollback failed. The startup sweep skips
+     * any staging directory carrying this marker, so the last copy of a
+     * session's logs is not wiped by the next `dsh` start.
+     */
+    async function markRecoveryCopy(trashRoot, sessionId, reasons) {
+      try {
+        await writeFile(
+          join(trashRoot, RECOVERY_MARKER),
+          `会话 ${sessionId} 的删除在回滚时失败。以下日志仍保存在这个目录里，请人工确认后再删除：\n${reasons.join('\n')}\n`,
+          'utf8',
+        )
+      } catch {
+        // Best effort; the error message already names the directory.
+      }
+    }
+
+    /**
+     * Clear garbage a crashed transaction left in the plugin's staging
+     * directory. Directories marked as recovery copies are kept for a person.
+     */
+    async function sweepTrashDirectory(home) {
+      const root = join(home, TRASH_DIRECTORY)
+      let entries
+      try {
+        entries = await readdir(root, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue
+        const dir = join(root, entry.name)
+        if (await exists(join(dir, RECOVERY_MARKER))) continue
+        await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {})
+      }
+      try {
+        await rmdir(root)
+      } catch {
+        // Recovery copies remain, so the directory stays.
+      }
+    }
+
+    /**
      * Physically remove one session that is not loaded in this Host.
      * @returns {{ok: true, status: number, body: object} | {ok: false, notFound: true}}
      */
@@ -541,6 +600,18 @@ export function apply(ctx) {
       const trashRoot = join(home, TRASH_DIRECTORY, `delete-${sessionId}-${randomUUID()}`)
       await mkdir(trashRoot, { recursive: true })
       const moved = []
+      /** Put staged log directories back and report the ones that failed. */
+      const restoreMoved = async () => {
+        const failed = []
+        for (const item of [...moved].reverse()) {
+          try {
+            await rename(item.to, item.from)
+          } catch (restoreError) {
+            failed.push({ item, restoreError })
+          }
+        }
+        return failed
+      }
       try {
         for (const [index, dir] of dirs.entries()) {
           const target = join(trashRoot, `${index}-${basename(dir)}`)
@@ -548,25 +619,24 @@ export function apply(ctx) {
           moved.push({ from: dir, to: target })
         }
       } catch (error) {
-        for (const item of moved.reverse()) {
-          await rename(item.to, item.from).catch(() => {})
-        }
-        await rm(trashRoot, { recursive: true, force: true }).catch(() => {})
+        const failed = await restoreMoved()
         if (archivedByUs) await registry?.unarchiveSession?.(sessionId).catch(() => {})
-        throw error
+        if (failed.length === 0) {
+          await rm(trashRoot, { recursive: true, force: true }).catch(() => {})
+          throw error
+        }
+        // Never delete the staging copy when its restore failed: it is now the
+        // only remaining copy of this session's logs.
+        const reasons = failed.map(({ item, restoreError }) =>
+          `会话日志回滚失败（${item.from}）：${String(restoreError?.message ?? restoreError)}`)
+        await markRecoveryCopy(trashRoot, sessionId, reasons)
+        throw new Error(
+          `会话日志回滚未完成：${reasons.join('；')}。日志仍保存在 ${trashRoot}，请人工恢复。原因：${String(error?.message ?? error)}`,
+        )
       }
 
       const warnings = []
       const removedCaches = []
-      for (const file of cacheFiles) {
-        try {
-          await rm(file, { force: true, maxRetries: 3, retryDelay: 100 })
-          removedCaches.push(file)
-        } catch (error) {
-          warnings.push(`投影缓存未能删除：${String(error?.message ?? error)}`)
-        }
-      }
-
       // Detach the id from every workspace that still accounts for it. If the
       // registry refuses a detach, restore references, log directories and the
       // previous archive state rather than leave a half-deleted session.
@@ -577,6 +647,10 @@ export function apply(ctx) {
           detached.push(workspace)
         }
       } catch (error) {
+        // Restore the log directories before the workspace references. A
+        // rollback that cannot finish keeps the staging directory instead of
+        // deleting the only remaining copy of the logs.
+        const failed = await restoreMoved()
         for (const workspace of detached.reverse()) {
           try {
             if (typeof workspace.attachSession === 'function') await workspace.attachSession(sessionId)
@@ -584,19 +658,31 @@ export function apply(ctx) {
             warnings.push(`工作区引用回滚失败（${workspace.id}）：${String(restoreError?.message ?? restoreError)}`)
           }
         }
-        for (const item of moved.reverse()) {
-          try {
-            await rename(item.to, item.from)
-          } catch (restoreError) {
-            warnings.push(`会话日志回滚失败（${item.from}）：${String(restoreError?.message ?? restoreError)}`)
-          }
-        }
         if (archivedByUs) await registry?.unarchiveSession?.(sessionId).catch(() => {})
-        await rm(trashRoot, { recursive: true, force: true }).catch(() => {})
-        error.message = warnings.length === 0
-          ? `删除失败，已回滚：${String(error?.message ?? error)}`
-          : `删除失败，且部分回滚需要人工检查：${warnings.join('；')}`
-        throw error
+        for (const { item, restoreError } of failed) {
+          warnings.push(`会话日志回滚失败（${item.from}）：${String(restoreError?.message ?? restoreError)}`)
+        }
+        const keep = failed.length > 0
+        if (keep) await markRecoveryCopy(trashRoot, sessionId, warnings)
+        else await rm(trashRoot, { recursive: true, force: true }).catch(() => {})
+        const message = !keep && warnings.length === 0
+          ? `已回滚：${String(error?.message ?? error)}`
+          : `部分回滚需要人工检查：${warnings.join('；')}${keep ? `。未能恢复的会话日志仍保存在 ${trashRoot}` : ''}`
+        const failure = error instanceof Error ? error : new Error(String(error))
+        failure.message = message
+        throw failure
+      }
+
+      // Projection caches are regenerable: remove them only after the log move
+      // and the workspace detach committed, so a rollback above leaves the
+      // session intact (caches included).
+      for (const file of cacheFiles) {
+        try {
+          await rm(file, { force: true, maxRetries: 3, retryDelay: 100 })
+          removedCaches.push(file)
+        } catch (error) {
+          warnings.push(`投影缓存未能删除：${String(error?.message ?? error)}`)
+        }
       }
 
       let unarchived = false
@@ -703,13 +789,18 @@ export function apply(ctx) {
     async function sweepPendingDeletions(home) {
       // A process that died mid-transaction may have left bytes in this
       // plugin-owned directory after their session ids had left the sessions
-      // tree. Finishing that cleanup is safe and does not touch any other path.
+      // tree. Finishing that cleanup is safe and does not touch any other path;
+      // recovery copies kept by a failed rollback are skipped.
+      await sweepTrashDirectory(home)
+      let ids
       try {
-        await rm(join(home, TRASH_DIRECTORY), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
-      } catch {
-        // Best effort; a later startup or explicit delete can try again.
+        ids = await readPendingDeletes(home)
+      } catch (error) {
+        // A corrupt or unreadable ledger must stay untouched: overwriting it
+        // with a later write would lose the queued deletions it still proves.
+        ctx.logger?.warn?.(`[session-manager] pending deletion ledger unreadable; leaving it untouched: ${String(error?.message ?? error)}`)
+        return
       }
-      const ids = await readPendingDeletes(home)
       let cleaned = 0
       for (const sessionId of ids) {
         if (sessionIsLive(sessionId)) continue

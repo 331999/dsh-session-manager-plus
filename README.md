@@ -43,7 +43,7 @@ dsh plugin --profile web remove dsh-session-manager-plus
 
 | 选      | 结果                        |
 | ------ | ------------------------- |
-| **覆盖** | 原会话继续，旧版本按你的设置归档（可在弹窗里勾掉） |
+| **覆盖** | fork 出一个新会话并由它接管，原会话按你的设置归档或彻底删除（可在弹窗里改） |
 | **分支** | 从这条提问 fork 一个新会话，原会话保持不动  |
 
 图片、文件这些附件会一起带过去，不用重新上传。
@@ -79,9 +79,9 @@ dsh plugin --profile web remove dsh-session-manager-plus
 - **每个对话一个面板**：面板跟着它所属的主对话走，切到别的对话再切回来，当前页面内的线程还在；**关掉标签页才算丢弃**；
 - **不创建临时 DSH 会话、不加载任何工具、不写会话日志**。问答只存在当前标签页的 JavaScript 内存里；关掉标签页或刷新页面就消失，主对话里不留任何记录，磁盘上也不会多出可恢复的副本。
 
-两处额度都是 **10 万字**：主对话转录 10 万字（超出保留最新的部分），引用上下文同样 10 万字、每条消息最多 2 万字——引用是这次提问的核心，优先级高于背景，一般对话根本用不到截断。
+两处额度都是 **10 万字**：主对话转录 10 万字（超出保留最新的部分；背景里每条消息最多 4,000 字），引用上下文同样 10 万字、每条消息最多 2 万字——引用是这次提问的核心，优先级高于背景，一般对话根本用不到截断。
 
-面板头部会标出它属于哪个对话、以及**从对话的哪个时间点开始**：
+面板头部会标出它属于哪个对话、以及**面板是什么时候打开的**：
 
 ![面板头部](docs/images/3-temp-ask-panel.png)
 
@@ -91,7 +91,7 @@ dsh plugin --profile web remove dsh-session-manager-plus
 
 ![会话菜单](docs/images/4-delete-menu.png)
 
-它会先把会话归档、再删掉日志目录和投影缓存、解除工作区引用并清理归档记录——不是"从列表里藏起来"。日志目录先按事务改名到插件回收站，任何一步失败都会恢复日志、归档状态和工作区引用。
+它会先把会话归档、再删掉日志目录和投影缓存、解除工作区引用并清理归档记录——不是"从列表里藏起来"。日志目录先按事务改名到插件回收站；移动或解除引用失败时会恢复日志、归档状态和工作区引用。如果回滚本身也失败（例如原路径被占用），未恢复的日志会留在回收站里的恢复目录（含 `RECOVERY.txt` 标记），错误信息会给出路径，之后的启动也不会自动清掉它，需人工恢复后再删除。
 
 如果会话正开在某个标签页或进程里，DSH 0.3 没有公开的单 Agent 卸载接口。确认删除后，插件会**立即归档并向待删除队列写入持久记录**，当前 `dsh` 进程退出、下次启动时会自动完成日志、投影缓存和会话记录的物理删除；你不需要重启后再手动操作一遍。
 
@@ -116,7 +116,7 @@ dsh plugin --profile web remove dsh-session-manager-plus
 - 旁路追问的问答线程：只在当前标签页的 JavaScript 内存中，不写入会话日志、localStorage 或磁盘
 - 旧版临时会话账本 `$DSH_HOME/session-manager-scratch.json`（仅用于从旧版迁移时清理一次；1.1.0 不再创建临时会话）
 - 待删除队列 `$DSH_HOME/session-manager-delete-pending.json`（启动时自动完成残留删除，成功后立即移除 id）
-- 删除暂存目录 `$DSH_HOME/session-manager-trash/`（只在一次物理删除事务期间暂存，启动时清空残留）
+- 删除暂存目录 `$DSH_HOME/session-manager-trash/`（只在一次物理删除事务期间暂存；启动时清空崩溃残留，带 `RECOVERY.txt` 标记的回滚遗留目录除外）
 
 </details>
 
@@ -138,6 +138,7 @@ dsh plugin --profile web remove dsh-session-manager-plus
 ├── index.js          # Host 半边：HTTP 路由（删除、无盘追问流、文件转发）
 ├── client.js         # 浏览器半边：气泡、编辑器、面板、菜单、对话框
 ├── test/host.test.mjs # 删除事务/回滚/延迟清理、旧版临时会话迁移、追问上下文回归
+├── test/client.test.mjs # 客户端插槽注册回归（无渲染 vm harness）
 ├── cordis.patch.yml  # 把插件挂进 profile
 ├── icon.svg
 ├── locale/{zh,en}.json
@@ -148,7 +149,7 @@ Host 半边在 `webServer` 上开同源路由；浏览器半边通过 `window.__
 
 本地调试：把仓库链接进 profile（`dsh plugin --profile web add link:D:/path/to/repo`），改客户端代码后 `Ctrl+R`，改 Host 代码后重新挂载插件或重启 `dsh web`。
 
-运行 Host 侧回归测试：`node --test test/host.test.mjs`（或 `pnpm test`）。
+运行回归测试：`node --test test/*.test.mjs`（或 `pnpm test`）。
 
 ---
 

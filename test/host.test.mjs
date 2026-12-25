@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -190,6 +190,167 @@ test('a failed workspace detach rolls back the log directories and archive state
   const two = await readFile(join(home, 'sessions', '--D-project-two--', SESSION_A, 'session.v4.jsonl.zstd'), 'utf8')
   assert.equal(one, 'log---D-project-one--')
   assert.equal(two, 'log---D-project-two--')
+})
+
+test('a rollback that cannot restore a log directory keeps the staged copy instead of deleting it', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  await makeSession(home, SESSION_A)
+  const state = { archived: new Set(), members: new Set([SESSION_A]) }
+  const { service } = makeRegistry(state, { failDetach: true })
+  // Block the restore of one project's log directory: once the transaction has
+  // moved it away, put a non-empty directory back at its original path. The
+  // other project's directory can be restored; this one must survive in trash.
+  const workspace = service.list()[0]
+  workspace.detachSession = async () => {
+    const blocked = join(home, 'sessions', '--D-project-one--', SESSION_A)
+    await mkdir(blocked, { recursive: true })
+    await writeFile(join(blocked, 'blocker.txt'), 'occupied', 'utf8')
+    throw new Error('simulated detach failure')
+  }
+  const { routes } = makeContext(service)
+
+  const response = await post(routes, '/dsh-session-manager/delete', { sessionId: SESSION_A })
+  assert.equal(response.status, 500)
+  assert.equal(response.body.ok, false)
+  assert.match(response.body.error, /部分回滚需要人工检查/)
+  assert.match(response.body.error, /未能恢复的会话日志仍保存在/)
+  assert.match(response.body.error, /session-manager-trash/)
+  // The directory that could be restored is back in the sessions tree.
+  const two = await readFile(join(home, 'sessions', '--D-project-two--', SESSION_A, 'session.v4.jsonl.zstd'), 'utf8')
+  assert.equal(two, 'log---D-project-two--')
+  // The one that could not be restored is still staged, with a recovery marker.
+  const trashRoot = join(home, 'session-manager-trash')
+  const staged = (await readdir(trashRoot, { withFileTypes: true })).filter((entry) => entry.isDirectory())
+  assert.equal(staged.length, 1)
+  const stagedDir = join(trashRoot, staged[0].name)
+  assert.match(await readFile(join(stagedDir, 'RECOVERY.txt'), 'utf8'), /人工/)
+  const stagedChildren = await readdir(stagedDir, { withFileTypes: true })
+  const logDir = stagedChildren.find((entry) => entry.isDirectory())
+  assert.ok(logDir)
+  const stagedLog = join(stagedDir, logDir.name, 'session.v4.jsonl.zstd')
+  assert.equal(await readFile(stagedLog, 'utf8'), 'log---D-project-one--')
+  // Caches are removed only after a committed detach, so the rollback left them.
+  assert.equal(await readFile(join(home, 'storages', 'session_projcache', 'sessions', `${SESSION_A}.json`), 'utf8'), '{}')
+
+  // A later `dsh` start sweeps crashed-transaction garbage but leaves the
+  // marked recovery copy alone.
+  makeContext(makeRegistry(state).service, new Map())
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  assert.match(await readFile(join(stagedDir, 'RECOVERY.txt'), 'utf8'), /人工/)
+  assert.equal(await readFile(stagedLog, 'utf8'), 'log---D-project-one--')
+})
+
+test('a corrupt pending-delete ledger is left untouched and loses no queued work', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  const ledger = join(home, 'session-manager-delete-pending.json')
+  const corrupt = '{not json'
+  await writeFile(ledger, corrupt, 'utf8')
+  const state = { archived: new Set(), members: new Set() }
+  const liveAgents = new Map([[SESSION_A, { cancel() {} }]])
+  const { service } = makeRegistry(state)
+  const { routes } = makeContext(service, liveAgents)
+
+  const failed = await post(routes, '/dsh-session-manager/delete', { sessionId: SESSION_A })
+  assert.equal(failed.status, 500)
+  assert.match(failed.body.error, /待删除队列/)
+  assert.equal(await readFile(ledger, 'utf8'), corrupt)
+  assert.deepEqual([...state.archived], [])
+
+  // A cold delete does not need the ledger, so it still succeeds; cleaning up
+  // the corrupt ledger afterwards is best-effort and must not break it.
+  await makeSession(home, SESSION_B)
+  const cold = await post(routes, '/dsh-session-manager/delete', { sessionId: SESSION_B })
+  assert.equal(cold.status, 200)
+  assert.equal(cold.body.ok, true)
+  assert.equal(await readFile(ledger, 'utf8'), corrupt)
+})
+
+test('ungrouped legacy and imported session ids can be deleted (not only session-<uuid>)', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  // Older DSH logs use a bare UUID; StudyMate-created QA sessions use a
+  // different prefix. Neither matches `session-<uuid>` and neither belongs to
+  // a registered workspace — those are the rows shown under "未分组".
+  const legacyId = '0015cc7b-0fb4-44ff-a5f4-cac6c40030a4'
+  const importedId = 'studymate-qa-8609f0f8-e468-4d09-9465-74d7fdbea705'
+  // The imported row was already archived (e.g. by an earlier delete attempt
+  // or from the menu); deleting it must also clear that archive record.
+  const state = { archived: new Set([importedId]), members: new Set() }
+  const { calls, service } = makeRegistry(state)
+  for (const id of [legacyId, importedId]) {
+    const dir = join(home, 'sessions', '--C-Users-ZhuanZ-StudyMate--', id)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'session.v4.jsonl.zstd'), 'log', 'utf8')
+    const cache = join(home, 'storages', 'session_projcache', 'sessions', `${id}.json`)
+    await mkdir(dirname(cache), { recursive: true })
+    await writeFile(cache, '{}', 'utf8')
+  }
+  const { routes } = makeContext(service)
+
+  const legacy = await post(routes, '/dsh-session-manager/delete', { sessionId: legacyId })
+  assert.equal(legacy.status, 200)
+  assert.equal(legacy.body.ok, true)
+  assert.equal(legacy.body.deferred, false)
+  assert.deepEqual(legacy.body.detached, [])
+  await assert.rejects(readFile(join(home, 'sessions', '--C-Users-ZhuanZ-StudyMate--', legacyId, 'session.v4.jsonl.zstd'), 'utf8'))
+  await assert.rejects(readFile(join(home, 'storages', 'session_projcache', 'sessions', `${legacyId}.json`), 'utf8'))
+
+  const imported = await post(routes, '/dsh-session-manager/delete', { sessionId: importedId })
+  assert.equal(imported.status, 200)
+  assert.equal(imported.body.ok, true)
+  assert.equal(imported.body.unarchived, true)
+  assert.deepEqual([...state.archived], [])
+  await assert.rejects(readFile(join(home, 'sessions', '--C-Users-ZhuanZ-StudyMate--', importedId, 'session.v4.jsonl.zstd'), 'utf8'))
+  await assert.rejects(readFile(join(home, 'storages', 'session_projcache', 'sessions', `${importedId}.json`), 'utf8'))
+  assert.equal(calls.detach, 0)
+  assert.equal(calls.archive, 1)
+})
+
+test('a live imported session is queued under its own id and finished on the next start', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  const importedId = 'studymate-qa-17423904-43ee-4b70-8726-8d796fd171c1'
+  const state = { archived: new Set(), members: new Set() }
+  const first = makeRegistry(state)
+  const firstContext = makeContext(first.service, new Map([[importedId, { cancel() {} }]]))
+
+  const response = await post(firstContext.routes, '/dsh-session-manager/delete', { sessionId: importedId })
+  assert.equal(response.status, 200)
+  assert.equal(response.body.deferred, true)
+  assert.deepEqual(JSON.parse(await readFile(join(home, 'session-manager-delete-pending.json'), 'utf8')), [importedId])
+
+  // Next start: the sweep must keep the imported id instead of filtering it out.
+  const second = makeRegistry(state)
+  makeContext(second.service, new Map())
+  await waitFor(async () => {
+    const ledger = JSON.parse(await readFile(join(home, 'session-manager-delete-pending.json'), 'utf8'))
+    return ledger.length === 0
+  })
+})
+
+test('delete rejects ids that are not a single path-safe segment', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  const state = { archived: new Set(), members: new Set() }
+  const { service } = makeRegistry(state)
+  const { routes } = makeContext(service)
+  // A real sibling directory a traversal could try to remove.
+  const outside = join(home, 'sessions', '--D-project-one--', 'outside')
+  await mkdir(outside, { recursive: true })
+  await writeFile(join(outside, 'keep.txt'), 'keep', 'utf8')
+  for (const sessionId of [
+    '../outside', 'a/b', 'a\\b', '..', '.', '', ' has space',
+    'x'.repeat(129), 'trailing.', '..\\outside', 'C:\\temp', null, 42,
+  ]) {
+    const response = await post(routes, '/dsh-session-manager/delete', { sessionId })
+    assert.equal(response.status, 400, `rejects ${JSON.stringify(sessionId)}`)
+    assert.equal(response.body.ok, false)
+  }
+  assert.equal(await readFile(join(outside, 'keep.txt'), 'utf8'), 'keep')
+  assert.deepEqual([...state.archived], [])
+  assert.equal((await readFile(join(home, 'sessions', '--D-project-one--', 'outside', 'keep.txt'), 'utf8')), 'keep')
 })
 
 test('a live session is queued, and the next startup finishes its physical deletion', async () => {
