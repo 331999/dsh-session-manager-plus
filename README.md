@@ -64,10 +64,12 @@ dsh plugin --profile web remove dsh-session-manager-plus
 发送之后，消息里仍然保持这个胶囊，而模型收到的是结构化的引用块（几个引用就是几个块；`docs/images` 中的截图来自旧版布局，功能位置以当前页面为准）：
 
 ```
-<chat_selection agent_id="session-…" turn="42" role="回答">
+<chat_selection agent_id="session-…" turn="42" role="assistant-step">
 被引用的原文
 </chat_selection>
 ```
+
+`role` 是稳定的 flow kind（`user` / `assistant-step` / `tool-call` …），不随界面语言变化；界面上的角色名才做本地化。
 
 ### 3. 临时追问：用完即删、完全不落盘的旁路面板
 

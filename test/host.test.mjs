@@ -421,7 +421,11 @@ test('side-ask streams live transcript context, drops injected context, skips du
     { type: 'user/message', seq: 1, time: 1, data: { role: 'user', id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: '主对话里的真实提问' }] } },
     { type: 'user/message', seq: 2, time: 2, data: { role: 'user', id: 'u2', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'INJECTED_RUNTIME_SECRET' }] } },
     { type: 'assistant/message', seq: 3, time: 3, data: { turn: 1, step: 1, message: { role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'test' }, content: [{ type: 'text', text: '主对话里的真实回答，包含被选择的那句话。' }] } } },
-    { type: 'turn/end', seq: 4, time: 4, data: { turn: 1, reason: { kind: 'completed' } } },
+    // A schedule-fired prompt and an agent-to-agent relay are genuine conversation,
+    // unlike the runtime context above.
+    { type: 'user/message', seq: 4, time: 4, data: { role: 'user', source: { kind: 'schedule' }, content: [{ type: 'text', text: 'SCHEDULE_REMINDER_TEXT' }] } },
+    { type: 'user/message', seq: 5, time: 5, data: { role: 'user', source: { kind: 'agent-message', form: 'relay' }, content: [{ type: 'text', text: 'AGENT_RELAY_TEXT' }] } },
+    { type: 'turn/end', seq: 6, time: 6, data: { turn: 2, reason: { kind: 'completed' } } },
   ]
   const sessions = {
     get(id) { return id === SESSION_A ? { ownEvents: () => events } : undefined },
@@ -464,6 +468,8 @@ test('side-ask streams live transcript context, drops injected context, skips du
   assert.match(prompt, /主对话里的真实提问/u)
   assert.match(prompt, /主对话里的真实回答/u)
   assert.doesNotMatch(prompt, /INJECTED_RUNTIME_SECRET/u)
+  assert.match(prompt, /SCHEDULE_REMINDER_TEXT/u)
+  assert.match(prompt, /AGENT_RELAY_TEXT/u)
   // The quote already sits in the digest; its neighbourhood must not be sent again.
   assert.doesNotMatch(prompt, /含被引用的文字/u)
   assert.match(prompt, /「被选择的那句话」/u)
@@ -701,4 +707,43 @@ test('side-ask normalizes thread history: trims a leading assistant, merges same
   assert.doesNotMatch(JSON.stringify(captured.messages), /ORPHAN_ASSISTANT/u)
   // The 6,000-char turn was clipped before it was merged into the history.
   assert.ok(last.length < 10_000, `last user turn stays bounded (${last.length})`)
+})
+
+test('side-ask aborts a silent model stream at the idle timeout and reports it', async (t) => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let aborted = false
+  const llm = {
+    stream(options) {
+      return (async function* () {
+        yield { type: 'text-delta', text: '开头' }
+        await new Promise((_resolve, reject) => {
+          options.signal.addEventListener('abort', () => {
+            aborted = true
+            reject(new Error('aborted'))
+          }, { once: true })
+        })
+      })()
+    },
+  }
+  const defaultModel = { currentSelection: () => ({ provider: 'fake', model: 'test' }) }
+  const state = { archived: new Set(), members: new Set() }
+  const { routes } = makeContext(makeRegistry(state).service, new Map(), { llm, defaultModel })
+  const pending = post(routes, '/dsh-session-manager/side-ask', {
+    sessionId: SESSION_A,
+    question: '在吗',
+    thread: [],
+  })
+  // Let the handler start the stream, emit its first chunk and arm the timer.
+  for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve))
+  t.mock.timers.tick(120_000)
+  const response = await pending
+  assert.equal(response.status, 200)
+  const frames = response.text.trim().split('\n').map((line) => JSON.parse(line))
+  assert.equal(frames[0].t, 'x')
+  assert.equal(frames[0].d, '开头')
+  assert.equal(frames.at(-1).t, 'e')
+  assert.match(frames.at(-1).d, /没有响应/u)
+  assert.equal(aborted, true)
 })

@@ -85,6 +85,29 @@ window.__ModuleLoader__.load({
       'delete.cancel': '取消',
       'delete.working': '正在删除…',
       'delete.failed': '删除失败：{message}',
+      'role.user': '提问',
+      'role.steering': '插话',
+      'role.assistant-step': '回答',
+      'role.tool-call': '工具输出',
+      'role.turn-process': '过程输出',
+      'role.command': '命令',
+      'role.context': '注入的上下文',
+      'role.turn-trigger': '回合触发',
+      'role.system-prompt': '系统提示',
+      'role.model-retry': '重试',
+      'role.compaction': '压缩摘要',
+      'role.manual-compaction': '手动压缩',
+      'role.inherited-history': '继承历史',
+      'role.turn-error': '错误',
+      'role.turn-max-tokens': '输出上限',
+      'role.turn-tail': '回合结束',
+      'role.workflow-run': '工作流',
+      'role.question-reply': '问题回复',
+      'role.command-input': '命令输入',
+      'turn.label': '第 {turn} 轮',
+      'quote.from': '引自 {source}\n{quote}',
+      'error.quoteExpired': '这条引用已失效（{ref}），请删掉引用胶囊后重新引用。',
+      'ask.failed': '追问失败',
       'common.close': '关闭',
     }
 
@@ -148,6 +171,29 @@ window.__ModuleLoader__.load({
       'delete.cancel': 'Cancel',
       'delete.working': 'Deleting…',
       'delete.failed': 'Delete failed: {message}',
+      'role.user': 'Question',
+      'role.steering': 'Steering',
+      'role.assistant-step': 'Answer',
+      'role.tool-call': 'Tool output',
+      'role.turn-process': 'Process output',
+      'role.command': 'Command',
+      'role.context': 'Injected context',
+      'role.turn-trigger': 'Turn trigger',
+      'role.system-prompt': 'System prompt',
+      'role.model-retry': 'Retry',
+      'role.compaction': 'Compaction',
+      'role.manual-compaction': 'Manual compaction',
+      'role.inherited-history': 'Inherited history',
+      'role.turn-error': 'Error',
+      'role.turn-max-tokens': 'Output limit',
+      'role.turn-tail': 'Turn end',
+      'role.workflow-run': 'Workflow',
+      'role.question-reply': 'Question reply',
+      'role.command-input': 'Command input',
+      'turn.label': 'Turn {turn}',
+      'quote.from': 'From {source}\n{quote}',
+      'error.quoteExpired': 'This quote has expired ({ref}) — remove the quote chip and quote again.',
+      'ask.failed': 'Side question failed',
       'common.close': 'Close',
     }
 
@@ -222,8 +268,24 @@ window.__ModuleLoader__.load({
     /**
      * Where a quote came from, read off the Chat row the selection sits in.
      * The row carries `data-chat-turn` and `data-chat-flow-kind`.
+     *
+     * `role` is the stable flow kind (what the model-facing tag carries); the
+     * human label is localized at read time. Older payloads carried a localized
+     * label (e.g. 回答) in `role`, which `roleLabel` still displays verbatim.
      * @returns `{ label, turn, role }` or undefined when the row is not a transcript row.
      */
+    const ROLE_KINDS = new Set([
+      'user', 'steering', 'assistant-step', 'tool-call', 'turn-process', 'command', 'context',
+      'turn-trigger', 'system-prompt', 'model-retry', 'compaction', 'manual-compaction',
+      'inherited-history', 'turn-error', 'turn-max-tokens', 'turn-tail', 'workflow-run',
+      'question-reply', 'command-input',
+    ])
+
+    function roleLabel(role) {
+      if (typeof role !== 'string' || role === '') return ''
+      return ROLE_KINDS.has(role) ? t(`role.${role}`) : role
+    }
+
     function sourceOfNode(node) {
       const el = node && node.nodeType === 3 ? node.parentElement : node
       if (!el || typeof el.closest !== 'function') return undefined
@@ -231,32 +293,11 @@ window.__ModuleLoader__.load({
       const kindRow = el.closest('[data-chat-flow-kind]')
       const turn = turnRow ? Number(turnRow.getAttribute('data-chat-turn')) : NaN
       const kind = kindRow ? kindRow.getAttribute('data-chat-flow-kind') : null
-      const roles = {
-        user: '提问',
-        steering: '插话',
-        'assistant-step': '回答',
-        'tool-call': '工具输出',
-        'turn-process': '过程输出',
-        command: '命令',
-        context: '注入的上下文',
-        'turn-trigger': '回合触发',
-        'system-prompt': '系统提示',
-        'model-retry': '重试',
-        'compaction': '压缩摘要',
-        'manual-compaction': '手动压缩',
-        'inherited-history': '继承历史',
-        'turn-error': '错误',
-        'turn-max-tokens': '输出上限',
-        'turn-tail': '回合结束',
-        'workflow-run': '工作流',
-        'question-reply': '问题回复',
-        'command-input': '命令输入',
-      }
-      const role = kind && Object.hasOwn(roles, kind) ? roles[kind] : null
+      const role = kind && ROLE_KINDS.has(kind) ? kind : null
       if (!Number.isFinite(turn) && role === null) return undefined
       const parts = []
-      if (Number.isFinite(turn)) parts.push(`第 ${turn} 轮`)
-      if (role !== null) parts.push(role)
+      if (Number.isFinite(turn)) parts.push(formatTemplate(t('turn.label'), { turn }))
+      if (role !== null) parts.push(roleLabel(role))
       return {
         label: parts.join(' · '),
         ...(Number.isFinite(turn) ? { turn } : {}),
@@ -413,7 +454,7 @@ window.__ModuleLoader__.load({
       if (typeof value === 'string') return value
       // Missing (evicted, or storage cleared): fail the send rather than
       // silently sending a placeholder sentence in place of the quote.
-      throw new Error(`这条引用已失效（${ref}），请删掉引用胶囊后重新引用。`)
+      throw new Error(formatTemplate(t('error.quoteExpired'), { ref }))
     }
 
     /**
@@ -545,7 +586,7 @@ window.__ModuleLoader__.load({
           const event = JSON.parse(trimmed)
           if (event?.t === 'x') onDelta(String(event.d ?? ''))
           else if (event?.t === 'r') onReasoning?.(String(event.d ?? ''))
-          else if (event?.t === 'e') failure = new Error(String(event.d ?? '追问失败'))
+          else if (event?.t === 'e') failure = new Error(String(event.d ?? t('ask.failed')))
         } catch (error) {
           // A mixed old-Host/new-client reload may still return plain text.
           if (error instanceof SyntaxError) onDelta(trimmed)
@@ -979,7 +1020,7 @@ window.__ModuleLoader__.load({
                   {
                     key: index,
                     className: 'sm-sentQuote',
-                    title: [quote.turn ? `第 ${quote.turn} 轮` : '', quote.role ?? '', quote.text].filter(Boolean).join(' · '),
+                  title: [quote.turn ? formatTemplate(t('turn.label'), { turn: quote.turn }) : '', roleLabel(quote.role), quote.text].filter(Boolean).join(' · '),
                   },
                   icon('quote', 12),
                   h('span', { className: 'sm-sentQuoteText' }, quoteLabel(quote.text)),
@@ -1090,7 +1131,11 @@ window.__ModuleLoader__.load({
       const quote = () => {
         if (parts.text.trim() === '') return
         const turn = node.location?.turn?.turn
-        const source = { label: typeof turn === 'number' ? `第 ${turn} 轮 · 提问` : '提问' }
+        const source = {
+          label: [typeof turn === 'number' ? formatTemplate(t('turn.label'), { turn }) : '', t('role.user')].filter(Boolean).join(' · '),
+          role: 'user',
+          ...(typeof turn === 'number' ? { turn } : {}),
+        }
         const payload = appendQuoteToComposer(parts.text, sessionId, source)
         if (!payload) {
           openDialog({ kind: 'notice', text: t('quote.noComposer') })
@@ -1147,7 +1192,7 @@ window.__ModuleLoader__.load({
                         {
                           key: index,
                           className: 'sm-sentQuote',
-                          title: [segment.turn ? `第 ${segment.turn} 轮` : '', segment.role ?? '', segment.text].filter(Boolean).join(' · '),
+                          title: [segment.turn ? formatTemplate(t('turn.label'), { turn: segment.turn }) : '', roleLabel(segment.role), segment.text].filter(Boolean).join(' · '),
                         },
                         icon('quote', 12),
                         h('span', { className: 'sm-sentQuoteText' }, quoteLabel(segment.text)),
@@ -1591,7 +1636,7 @@ window.__ModuleLoader__.load({
                 { className: 'sm-quoteRow' },
                 h(
                   'div',
-                  { className: 'sm-quoteChip', title: quoteSource === '' ? quote : `引自${quoteSource}\n${quote}` },
+              { className: 'sm-quoteChip', title: quoteSource === '' ? quote : formatTemplate(t('quote.from'), { source: quoteSource, quote }) },
                   icon('quote', 12),
                   h('span', { className: 'sm-quoteChipLabel' }, quoteLabel(quote)),
                   h(

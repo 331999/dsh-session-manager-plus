@@ -36,6 +36,9 @@ const SIDE_ASK_SYSTEM = [
   '4. 用与提问相同的语言回答（默认中文）；可以用 Markdown，但要简洁。',
 ].join('\n')
 
+/** Abort a side-ask model call that has produced no chunk for this long. */
+const SIDE_ASK_IDLE_TIMEOUT_MS = 120_000
+
 /** Session ids are brand strings; reject anything that could escape the storage root. */
 function validSessionId(value) {
   return typeof value === 'string' && SESSION_ID.test(value)
@@ -192,9 +195,13 @@ function messageText(message) {
  * context, skill catalogs and time snapshots as user messages. Those carry
  * `source.kind` other than `user` and must stay out of the transcript — they
  * are instructions for the main Agent, not things the user said, and their
- * bulk only confuses a side question. Compaction checkpoints are the one
- * injected kind that is part of the conversation.
+ * bulk only confuses a side question. Three kinds are genuine conversation:
+ * compaction checkpoints (the summary the main model runs on), `schedule`
+ * prompts (a user-configured reminder firing) and `agent-message` relays
+ * (content another agent addressed to this conversation).
  */
+const CONVERSATION_USER_KINDS = new Set(['user', 'schedule', 'agent-message'])
+
 function conversationMessage(event) {
   if (event?.type !== 'user/message' && event?.type !== 'assistant/message') return undefined
   const message = eventMessage(event)
@@ -202,7 +209,7 @@ function conversationMessage(event) {
   const kind = message?.source?.kind
   if (event.type === 'user/message') {
     const checkpoint = kind === 'compaction-checkpoint' || kind === 'compact-checkpoint'
-    if (!checkpoint && kind !== undefined && kind !== 'user') return undefined
+    if (!checkpoint && kind !== undefined && !CONVERSATION_USER_KINDS.has(kind)) return undefined
     return { message, checkpoint }
   }
   return { message, checkpoint: false }
@@ -298,9 +305,6 @@ function plainText(text) {
 function surfaceTranscript(session, events, options = {}) {
   const perMessage = options.perMessage ?? 4000
   const total = options.total ?? 100000
-  // `after` turns the same reader into a delta: only the turns this panel has not
-  // seen yet, which is how a long-lived panel follows the main conversation.
-  const after = typeof options.after === 'number' ? options.after : Number.NEGATIVE_INFINITY
   const order = Array.isArray(options.order)
     ? options.order
     : Array.isArray(session?.surface?.nodes) ? session.surface.nodes : null
@@ -315,7 +319,7 @@ function surfaceTranscript(session, events, options = {}) {
   }
   if (lastEnd > Number.NEGATIVE_INFINITY) closed = lastEnd
   const visible = (order === null ? events : order.map((seq) => bySeq.get(seq)).filter(Boolean)).filter(
-    (event) => typeof event?.seq !== 'number' || (event.seq <= closed && event.seq > after),
+    (event) => typeof event?.seq !== 'number' || event.seq <= closed,
   )
   const rows = []
   for (const event of visible) {
@@ -328,12 +332,6 @@ function surfaceTranscript(session, events, options = {}) {
     rows.push(checkpoint ? `【主对话压缩摘要】\n${body}` : `【${event.type === 'user/message' ? '用户' : '助手'}】${body}`)
   }
   let digest = rows.join('\n\n')
-  // A delta that starts mid-turn (its question opened before the previous ask)
-  // would read as an answer to nothing; drop that orphan.
-  if (after > Number.NEGATIVE_INFINITY && digest.startsWith('【助手】')) {
-    const cut = digest.indexOf('\n\n')
-    digest = cut < 0 ? '' : digest.slice(cut + 2)
-  }
   if (digest.length > total) digest = `…${digest.slice(digest.length - total)}`
   return digest
 }
@@ -1008,7 +1006,23 @@ export function apply(ctx) {
             const emit = (type, data) => {
               if (!res.destroyed && !res.writableEnded) res.write(`${JSON.stringify({ t: type, d: data })}\n`)
             }
+            const timeoutText = `模型超过 ${Math.round(SIDE_ASK_IDLE_TIMEOUT_MS / 1000)} 秒没有响应，已中止本次追问。`
+            let idleTimer = null
+            let timedOut = false
+            const armIdle = () => {
+              if (idleTimer !== null) clearTimeout(idleTimer)
+              idleTimer = setTimeout(() => {
+                timedOut = true
+                controller.abort()
+              }, SIDE_ASK_IDLE_TIMEOUT_MS)
+            }
+            const disarmIdle = () => {
+              if (idleTimer === null) return
+              clearTimeout(idleTimer)
+              idleTimer = null
+            }
             try {
+              armIdle()
               const stream = llm.stream({
                 provider: selection.provider,
                 model: selection.model,
@@ -1018,6 +1032,7 @@ export function apply(ctx) {
                 signal: controller.signal,
               })
               for await (const chunk of stream) {
+                armIdle()
                 if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
                   emit('x', chunk.text)
                 } else if (chunk?.type === 'reasoning-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
@@ -1038,11 +1053,15 @@ export function apply(ctx) {
                   }
                 }
               }
+              if (timedOut) emit('e', timeoutText)
             } catch (error) {
-              if (!controller.signal.aborted) {
+              if (timedOut) {
+                emit('e', timeoutText)
+              } else if (!controller.signal.aborted) {
                 emit('e', `追问失败：${String(error?.message ?? error)}`)
               }
             } finally {
+              disarmIdle()
               if (!res.writableEnded) res.end()
             }
           })().catch((error) => {
