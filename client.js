@@ -1347,6 +1347,20 @@ window.__ModuleLoader__.load({
       const scrollRef = React.useRef(null)
       const threadRef = React.useRef([])
       const seenRequest = React.useRef(0)
+      const inputRef = React.useRef(null)
+      // The temp-ask box grows with its draft, but only up to a few lines —
+      // past that it scrolls so the panel keeps room for the thread.
+      const PANEL_INPUT_MAX_HEIGHT = 152
+      const growInput = () => {
+        const node = inputRef.current
+        if (!node) return
+        node.style.height = 'auto'
+        const height = node.scrollHeight
+        // A hidden (keepMounted) tab reports 0; leave the height alone then and
+        // let the next focus/change grow it once it is actually laid out.
+        if (height > 0) node.style.height = `${Math.min(height, PANEL_INPUT_MAX_HEIGHT)}px`
+      }
+      React.useLayoutEffect(growInput, [draft])
 
       // Each conversation keeps its own panel: switching away parks the thread and
       // switching back brings it back. Nothing in this store is persisted.
@@ -1662,11 +1676,13 @@ window.__ModuleLoader__.load({
             { className: 'sm-composeRow' },
             h('textarea', {
               className: 'sm-panelInput',
+              ref: inputRef,
               'aria-label': t('ask.placeholder'),
               value: draft,
               rows: 1,
               placeholder: t('ask.placeholder'),
               onChange: (event) => setDraft(event.target.value),
+              onFocus: growInput,
               onKeyDown,
             }),
             busy
@@ -2286,7 +2302,7 @@ window.__ModuleLoader__.load({
 .sm-panelError{color:var(--dsw-alias-state-error-primary,#d33);font-size:12.5px;line-height:1.6}
 .sm-panelCompose{display:flex;flex-direction:column;gap:8px;padding:0 12px 12px;border-top:0}
 .sm-composeRow{display:flex;align-items:flex-end;gap:8px;padding:10px 10px 10px 14px;border-radius:28px;background:var(--dsw-alias-bg-base,#fff);box-shadow:0 0 0 .5px rgba(0,0,0,.1),0 4px 16px rgba(0,0,0,.03),0 0 24px rgba(0,0,0,.03)}
-.sm-panelInput{flex:1;min-width:0;box-sizing:border-box;resize:none;padding:4px 0;border:0;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;line-height:24px}
+.sm-panelInput{flex:1;min-width:0;box-sizing:border-box;resize:none;padding:4px 0;border:0;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;line-height:24px;max-height:152px;overflow-y:auto}
 .sm-panelInput:focus{outline:none}
 .sm-panelInput::placeholder{color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary))}
 .sm-sendBtn{display:grid;place-items:center;flex:none;width:34px;height:34px;padding:0;border:0;border-radius:999px;background:var(--dsw-alias-state-business-primary,#4176e6);color:#fff;cursor:pointer;transition:background .12s}
