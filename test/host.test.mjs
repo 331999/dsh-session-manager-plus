@@ -800,3 +800,55 @@ test('side-ask aborts a silent model stream at the idle timeout and reports it',
   assert.match(frames.at(-1).d, /没有响应/u)
   assert.equal(aborted, true)
 })
+
+test('side-ask follows the session\'s latest model selection over the global default', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  const events = [
+    { type: 'model/selection', seq: 1, data: { provider: 'first', model: 'one' } },
+    { type: 'user/message', seq: 2, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] } },
+    { type: 'model/selection', seq: 3, data: { provider: 'switched', model: 'two', reasoningEffort: 'high' } },
+    { type: 'turn/end', seq: 4, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  const sessions = {
+    get(id) { return id === SESSION_A ? { ownEvents: () => events } : undefined },
+    list() { return [] },
+  }
+  let captured
+  const llm = {
+    stream(options) {
+      captured = options
+      return (async function* () {
+        yield { type: 'text-delta', text: 'ok' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const defaultModel = { currentSelection: () => ({ provider: 'global', model: 'default' }) }
+  const state = { archived: new Set(), members: new Set() }
+  const { routes } = makeContext(makeRegistry(state).service, new Map(), { sessions, llm, defaultModel })
+  const response = await post(routes, '/dsh-session-manager/side-ask', {
+    sessionId: SESSION_A,
+    question: '哪条模型？',
+    thread: [],
+  })
+  assert.equal(response.status, 200)
+  assert.equal(captured.provider, 'switched')
+  assert.equal(captured.model, 'two')
+  assert.equal(captured.reasoningEffort, 'high')
+})
+
+test('/info stays a minimal health view without local paths or session ids', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  const state = { archived: new Set(), members: new Set() }
+  const { routes } = makeContext(makeRegistry(state).service)
+  const response = await post(routes, '/dsh-session-manager/info', {})
+  assert.equal(response.status, 200)
+  assert.equal(response.body.ok, true)
+  assert.equal('home' in response.body, false)
+  assert.equal('sessionsRoot' in response.body, false)
+  assert.equal('liveSessionIds' in response.body, false)
+  assert.equal(typeof response.body.hasLlm, 'boolean')
+  assert.equal(typeof response.body.archivedCount, 'number')
+})

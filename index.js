@@ -433,6 +433,30 @@ function normalizeThread(thread) {
   return turns
 }
 
+/**
+ * The route the main conversation last switched to: its latest
+ * `model/selection` event (`{ provider, model, reasoningEffort? }`). Undefined
+ * when the session never switched — the caller then falls back to the global
+ * default, which covers sessions that never recorded a selection.
+ */
+function sessionModelSelection(events) {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event?.type !== 'model/selection') continue
+    const data = event.data
+    if (!data || typeof data.provider !== 'string' || data.provider === '') continue
+    if (typeof data.model !== 'string' || data.model === '') continue
+    return {
+      provider: data.provider,
+      model: data.model,
+      ...(typeof data.reasoningEffort === 'string' && data.reasoningEffort !== ''
+        ? { reasoningEffort: data.reasoningEffort }
+        : {}),
+    }
+  }
+  return undefined
+}
+
 export function apply(ctx) {
   ctx.inject(['webServer'], (wctx) => {
     const webServer = wctx.webServer
@@ -443,6 +467,7 @@ export function apply(ctx) {
       webServer.register({
         kind: 'exact',
         path: `${ROUTE_PREFIX}/info`,
+        // Diagnostic health view only: no local paths and no session ids.
         handler: (req, res) => {
           void (async () => {
             const home = harnessHome()
@@ -455,11 +480,8 @@ export function apply(ctx) {
               archivedError = String(error?.message ?? error)
             }
             const selection = ctx.get('agentDefaultModel')?.currentSelection?.()
-            const live = ctx.get('sessions')?.list?.() ?? []
             json(res, 200, {
               ok: true,
-              home,
-              sessionsRoot,
               sessionsRootExists: await exists(sessionsRoot),
               archivedCount: archived.length,
               archivedError,
@@ -467,7 +489,6 @@ export function apply(ctx) {
               hasPersistence: Boolean(ctx.get('sessionPersistence')),
               hasAgents: Boolean(ctx.get('agents')),
               defaultModel: selection ? { provider: selection.provider, model: selection.model } : null,
-              liveSessionIds: live.map((session) => session.id),
             })
           })().catch((error) => json(res, bodyErrorStatus(error), { ok: false, error: String(error?.message ?? error) }))
         },
@@ -937,11 +958,6 @@ export function apply(ctx) {
             if (question === '') return json(res, 400, { ok: false, error: '追问内容为空。' })
             if (question.length > 8_000) return json(res, 400, { ok: false, error: '追问内容太长。' })
 
-            const selection = ctx.get('agentDefaultModel')?.currentSelection?.()
-            if (!selection?.provider || !selection?.model) {
-              return json(res, 500, { ok: false, error: '读不到默认模型配置。' })
-            }
-
             // Prefer the live Session's in-memory events: the newest turn may not
             // have reached the JSONL file yet, and the panel must see what the main
             // conversation just said. It falls back to durable storage when cold.
@@ -949,6 +965,12 @@ export function apply(ctx) {
               ? (ctx.get('sessions')?.get?.(sessionId) ?? ctx.get('agents')?.get?.(sessionId)?.session)
               : undefined
             const events = validSessionId(sessionId) ? await sessionEvents(ctx, sessionId) : []
+            // Follow the model the main conversation actually switched to. The
+            // global default only covers sessions that never recorded a change.
+            const selection = sessionModelSelection(events) ?? ctx.get('agentDefaultModel')?.currentSelection?.()
+            if (!selection?.provider || !selection?.model) {
+              return json(res, 500, { ok: false, error: '读不到可用模型配置。' })
+            }
             // A live session carries its own authoritative surface order. A cold
             // log is folded the same way (append / replace) so a compacted history
             // contributes its checkpoint plus the turns after it, not the raw
@@ -1007,8 +1029,22 @@ export function apply(ctx) {
               'x-accel-buffering': 'no',
             })
 
-            const emit = (type, data) => {
-              if (!res.destroyed && !res.writableEnded) res.write(`${JSON.stringify({ t: type, d: data })}\n`)
+            const emit = async (type, data) => {
+              if (res.destroyed || res.writableEnded) return
+              const wrote = res.write(`${JSON.stringify({ t: type, d: data })}\n`)
+              // Honour backpressure: wait for the socket to drain before producing
+              // more output instead of buffering an unbounded stream in memory.
+              if (wrote === false && typeof res.once === 'function') {
+                await new Promise((resolve) => {
+                  const done = () => {
+                    res.off?.('drain', done)
+                    res.off?.('close', done)
+                    resolve()
+                  }
+                  res.once('drain', done)
+                  res.once('close', done)
+                })
+              }
             }
             const timeoutText = `模型超过 ${Math.round(SIDE_ASK_IDLE_TIMEOUT_MS / 1000)} 秒没有响应，已中止本次追问。`
             let idleTimer = null
@@ -1038,31 +1074,31 @@ export function apply(ctx) {
               for await (const chunk of stream) {
                 armIdle()
                 if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
-                  emit('x', chunk.text)
+                  await emit('x', chunk.text)
                 } else if (chunk?.type === 'reasoning-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
-                  emit('r', chunk.text)
+                  await emit('r', chunk.text)
                 } else if (chunk?.type === 'finish') {
                   const reason = chunk.reason
                   if (reason?.kind === 'error') {
-                    emit('e', `模型返回错误：${reason.failure?.message ?? 'unknown'}`)
+                    await emit('e', `模型返回错误：${reason.failure?.message ?? 'unknown'}`)
                     break
                   }
                   if (reason?.kind === 'max-tokens') {
-                    emit('e', '回答达到输出上限，内容被截断；可以发送「继续」接着问。')
+                    await emit('e', '回答达到输出上限，内容被截断；可以发送「继续」接着问。')
                     break
                   }
                   if (reason?.kind === 'aborted' && !controller.signal.aborted) {
-                    emit('e', `模型请求被中止：${reason.failure?.message ?? 'unknown'}`)
+                    await emit('e', `模型请求被中止：${reason.failure?.message ?? 'unknown'}`)
                     break
                   }
                 }
               }
-              if (timedOut) emit('e', timeoutText)
+              if (timedOut) await emit('e', timeoutText)
             } catch (error) {
               if (timedOut) {
-                emit('e', timeoutText)
+                await emit('e', timeoutText)
               } else if (!controller.signal.aborted) {
-                emit('e', `追问失败：${String(error?.message ?? error)}`)
+                await emit('e', `追问失败：${String(error?.message ?? error)}`)
               }
             } finally {
               disarmIdle()
