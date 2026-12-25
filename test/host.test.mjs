@@ -97,6 +97,7 @@ function makeContext(service, liveAgents = new Map(), extras = {}) {
       if (name === 'sessions') return extras.sessions ?? { get() { return undefined }, list() { return [] } }
       if (name === 'llm') return extras.llm
       if (name === 'agentDefaultModel') return extras.defaultModel
+      if (name === 'sessionPersistence') return extras.sessionPersistence
       return undefined
     },
   }
@@ -412,7 +413,7 @@ test('legacy scratch cleanup removes only ledgered temp sessions and the old scr
   assert.equal(routes.has('/dsh-session-manager/scratch-cancel'), false)
 })
 
-test('side-ask streams live transcript context, drops injected context, includes quote context, and passes no tools', async () => {
+test('side-ask streams live transcript context, drops injected context, skips duplicate quote context, and passes no tools', async () => {
   const home = await makeHome()
   process.env.DSH_HOME = home
   const events = [
@@ -449,8 +450,9 @@ test('side-ask streams live transcript context, drops injected context, includes
   })
   assert.equal(response.status, 200)
   const frames = response.text.trim().split('\n').map((line) => JSON.parse(line))
-  assert.deepEqual(frames.map((frame) => frame.t), ['x', 'x'])
-  assert.equal(frames.map((frame) => frame.d).join(''), '回答完毕')
+  assert.deepEqual(frames.map((frame) => frame.t), ['r', 'x', 'x'])
+  assert.equal(frames[0].d, 'unused')
+  assert.equal(frames.filter((frame) => frame.t === 'x').map((frame) => frame.d).join(''), '回答完毕')
   assert.deepEqual(captured.messages.map((message) => message.role), ['user', 'assistant', 'user'])
   assert.equal(captured.messages[1].source.kind, 'model')
   assert.equal(captured.provider, 'fake')
@@ -461,7 +463,9 @@ test('side-ask streams live transcript context, drops injected context, includes
   assert.match(prompt, /主对话里的真实提问/u)
   assert.match(prompt, /主对话里的真实回答/u)
   assert.doesNotMatch(prompt, /INJECTED_RUNTIME_SECRET/u)
-  assert.match(prompt, /含被引用的文字/u)
+  // The quote already sits in the digest; its neighbourhood must not be sent again.
+  assert.doesNotMatch(prompt, /含被引用的文字/u)
+  assert.match(prompt, /「被选择的那句话」/u)
   assert.match(prompt, /被选择的那句话/u)
   const allMessages = captured.messages.map((message) => message.content[0].text).join('\n')
   assert.match(allMessages, /上一问/u)
@@ -484,4 +488,165 @@ test('side-ask streams live transcript context, drops injected context, includes
   const failedFrames = failed.text.trim().split('\n').map((line) => JSON.parse(line))
   assert.deepEqual(failedFrames.map((frame) => frame.t), ['x', 'e'])
   assert.equal(failedFrames[1].d, '模型返回错误：额度不足')
+})
+
+test('side-ask keeps inherited parent context on a live forked session', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  // A fork's log starts with the parent's inherited events (seq 0..2), then
+  // the child's own turns (seq 3..5). `surface.nodes` covers both, while
+  // `ownEvents()` would only return the child tail.
+  const events = [
+    { type: 'user/message', seq: 0, surfaceOp: 'append', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '父会话里的提问 INHERITED_Q' }] } },
+    { type: 'assistant/message', seq: 1, surfaceOp: 'append', data: { role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'test' }, content: [{ type: 'text', text: '父会话里的回答 INHERITED_A' }] } },
+    { type: 'turn/end', seq: 2, data: { turn: 1, reason: { kind: 'completed' } } },
+    { type: 'user/message', seq: 3, surfaceOp: 'append', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '分支后的新提问 CHILD_Q' }] } },
+    { type: 'assistant/message', seq: 4, surfaceOp: 'append', data: { role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'test' }, content: [{ type: 'text', text: '分支后的新回答 CHILD_A' }] } },
+    { type: 'turn/end', seq: 5, data: { turn: 2, reason: { kind: 'completed' } } },
+  ]
+  const childOwn = events.slice(3)
+  const sessions = {
+    get(id) {
+      if (id !== SESSION_A) return undefined
+      return {
+        ownEvents: () => childOwn,
+        readEvents: async () => events,
+        surface: { nodes: [0, 1, 3, 4] },
+      }
+    },
+    list() { return [] },
+  }
+  let captured
+  const llm = {
+    stream(options) {
+      captured = options
+      return (async function* () {
+        yield { type: 'text-delta', text: '好' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const defaultModel = { currentSelection: () => ({ provider: 'fake', model: 'test' }) }
+  const state = { archived: new Set(), members: new Set() }
+  const { routes } = makeContext(makeRegistry(state).service, new Map(), { sessions, llm, defaultModel })
+  const response = await post(routes, '/dsh-session-manager/side-ask', {
+    sessionId: SESSION_A,
+    question: '继续解释',
+    thread: [],
+  })
+  assert.equal(response.status, 200)
+  const prompt = captured.messages.at(-1).content[0].text
+  assert.match(prompt, /INHERITED_Q/u)
+  assert.match(prompt, /INHERITED_A/u)
+  assert.match(prompt, /CHILD_Q/u)
+  assert.match(prompt, /CHILD_A/u)
+})
+
+test('side-ask folds a cold compacted log: checkpoint + later turns, not the raw pre-compaction log', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  const events = [
+    { type: 'user/message', seq: 0, surfaceOp: 'append', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'OLD_RAW_QUESTION' }] } },
+    { type: 'assistant/message', seq: 1, surfaceOp: 'append', data: { role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'test' }, content: [{ type: 'text', text: 'OLD_RAW_ANSWER' }] } },
+    { type: 'turn/end', seq: 2, data: { turn: 1, reason: { kind: 'completed' } } },
+    {
+      type: 'user/message',
+      seq: 3,
+      surfaceOp: { op: 'replace', startSeq: 0, endSeq: 1 },
+      data: {
+        role: 'user',
+        source: { kind: 'compact-checkpoint', compactionId: 'c1' },
+        content: [{ type: 'text', text: 'This is an automatically generated checkpoint condensing an earlier span of the conversation.\n\n<compacted-summary>CHECKPOINT_SUMMARY_TEXT</compacted-summary>' }],
+      },
+    },
+    { type: 'user/message', seq: 4, surfaceOp: 'append', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'POST_COMPACT_QUESTION' }] } },
+    { type: 'assistant/message', seq: 5, surfaceOp: 'append', data: { role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'test' }, content: [{ type: 'text', text: 'POST_COMPACT_ANSWER' }] } },
+    { type: 'turn/end', seq: 6, data: { turn: 2, reason: { kind: 'completed' } } },
+  ]
+  const sessionPersistence = {
+    async open(id) {
+      assert.equal(id, SESSION_A)
+      return {
+        async read() { return { events } },
+        async close() {},
+      }
+    },
+  }
+  let captured
+  const llm = {
+    stream(options) {
+      captured = options
+      return (async function* () {
+        yield { type: 'text-delta', text: '好' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const defaultModel = { currentSelection: () => ({ provider: 'fake', model: 'test' }) }
+  const state = { archived: new Set(), members: new Set() }
+  const sessions = { get() { return undefined }, list() { return [] } }
+  const { routes } = makeContext(makeRegistry(state).service, new Map(), { sessions, llm, defaultModel, sessionPersistence })
+  const response = await post(routes, '/dsh-session-manager/side-ask', {
+    sessionId: SESSION_A,
+    quote: 'OLD_RAW_QUESTION',
+    quoteSource: '第 1 轮 · 提问',
+    question: '刚才说了什么？',
+    thread: [],
+  })
+  assert.equal(response.status, 200)
+  const prompt = captured.messages.at(-1).content[0].text
+  const [digestPart] = prompt.split('【引用文字所在的消息（整条消息，仅作上下文）】')
+  assert.match(digestPart, /CHECKPOINT_SUMMARY_TEXT/u)
+  assert.match(digestPart, /POST_COMPACT_QUESTION/u)
+  assert.match(digestPart, /POST_COMPACT_ANSWER/u)
+  assert.doesNotMatch(digestPart, /OLD_RAW_QUESTION/u)
+  assert.doesNotMatch(digestPart, /OLD_RAW_ANSWER/u)
+  assert.doesNotMatch(prompt, /compacted-summary/u)
+  // The quote came from a compacted-away message, so its neighbourhood is
+  // looked up in the raw event log and travels with the quote after all.
+  assert.match(prompt, /含被引用的文字/u)
+  assert.match(prompt, /「OLD_RAW_QUESTION」/u)
+})
+
+test('side-ask normalizes thread history: trims a leading assistant, merges same-role turns, caps long turns', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  let captured
+  const llm = {
+    stream(options) {
+      captured = options
+      return (async function* () {
+        yield { type: 'text-delta', text: '好' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const defaultModel = { currentSelection: () => ({ provider: 'fake', model: 'test' }) }
+  const state = { archived: new Set(), members: new Set() }
+  const { routes } = makeContext(makeRegistry(state).service, new Map(), { llm, defaultModel })
+  const long = 'L'.repeat(6000)
+  const response = await post(routes, '/dsh-session-manager/side-ask', {
+    sessionId: SESSION_A,
+    question: '现在呢？',
+    thread: [
+      { role: 'assistant', text: 'ORPHAN_ASSISTANT' },
+      { role: 'user', text: 'u1' },
+      { role: 'assistant', text: 'a1' },
+      { role: 'user', text: 'u2' },
+      { role: 'assistant', text: '' },
+      { role: 'user', text: `u3 ${long}` },
+    ],
+  })
+  assert.equal(response.status, 200)
+  const roles = captured.messages.map((message) => message.role)
+  assert.deepEqual(roles, ['user', 'assistant', 'user'])
+  assert.equal(captured.messages[0].content[0].text, 'u1')
+  assert.equal(captured.messages[1].content[0].text, 'a1')
+  const last = captured.messages[2].content[0].text
+  assert.match(last, /^u2\n\nu3 L/u)
+  assert.match(last, /（已截断）/u)
+  assert.match(last, /【追问】\n现在呢？/u)
+  assert.doesNotMatch(JSON.stringify(captured.messages), /ORPHAN_ASSISTANT/u)
+  // The 6,000-char turn was clipped before it was merged into the history.
+  assert.ok(last.length < 10_000, `last user turn stays bounded (${last.length})`)
 })

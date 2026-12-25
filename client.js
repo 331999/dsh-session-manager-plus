@@ -42,6 +42,9 @@ window.__ModuleLoader__.load({
       'version.branchDesc': '当前会话保持不动，新版本成为一条独立的分支会话。',
       'version.working': '正在创建新版本…',
       'version.failed': '没能创建新版本：{message}',
+      'version.createdNotOpened': '新版本已创建并提交了修改后的提问，但没能打开它（{id}）：{message}',
+      'version.orphanCleaned': '；未完成的副本已清理。',
+      'version.orphanLeft': '；未完成的副本 {id} 没能自动清理，请到会话列表里手动删除。',
       'version.archiveFailed': '新版本已创建并打开，但旧会话处理失败：{message}',
       'quote.action': '引用',
       'quote.whole': '把整条提问引用到输入框',
@@ -101,6 +104,9 @@ window.__ModuleLoader__.load({
       'version.branchDesc': 'Keep this conversation untouched and continue the edited message as a separate branch.',
       'version.working': 'Creating the new version…',
       'version.failed': 'Could not create the new version: {message}',
+      'version.createdNotOpened': 'The new version was created with the edited prompt, but could not be opened ({id}): {message}',
+      'version.orphanCleaned': '; the incomplete copy was cleaned up.',
+      'version.orphanLeft': '; the incomplete copy {id} could not be cleaned up automatically — delete it from the session list.',
       'version.archiveFailed': 'The new version was created and opened, but handling the original conversation failed: {message}',
       'quote.action': 'Quote',
       'quote.whole': 'Quote this message into the composer',
@@ -476,8 +482,8 @@ window.__ModuleLoader__.load({
       return parsed
     }
 
-    /** Read the side-ask NDJSON stream: text deltas and structured stream errors. */
-    async function readSideAskStream(response, onDelta) {
+    /** Read the side-ask NDJSON stream: text/reasoning deltas and structured stream errors. */
+    async function readSideAskStream(response, onDelta, onReasoning) {
       if (!response.ok || !response.body) {
         const text = await response.text().catch(() => '')
         let message = text
@@ -498,6 +504,7 @@ window.__ModuleLoader__.load({
         try {
           const event = JSON.parse(trimmed)
           if (event?.t === 'x') onDelta(String(event.d ?? ''))
+          else if (event?.t === 'r') onReasoning?.(String(event.d ?? ''))
           else if (event?.t === 'e') failure = new Error(String(event.d ?? '追问失败'))
         } catch (error) {
           // A mixed old-Host/new-client reload may still return plain text.
@@ -520,14 +527,14 @@ window.__ModuleLoader__.load({
       if (failure !== null) throw failure
     }
 
-    async function streamSideAsk({ sessionId, quote, quoteSource, question, thread, signal, onDelta }) {
+    async function streamSideAsk({ sessionId, quote, quoteSource, question, thread, signal, onDelta, onReasoning }) {
       const response = await fetch(`${API}/side-ask`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ sessionId, quote, quoteSource, question, thread }),
         signal,
       })
-      await readSideAskStream(response, onDelta)
+      await readSideAskStream(response, onDelta, onReasoning)
     }
 
     // --------------------------------------------------------------- markdown
@@ -1188,6 +1195,40 @@ window.__ModuleLoader__.load({
 
     // ----------------------------------------------------------- side-ask panel
 
+    /**
+     * One row of the temp-ask thread. React.memo keeps every settled row out
+     * of the streaming re-render: the thread array copies row references, so a
+     * delta that replaces only the last row leaves the earlier props identical.
+     */
+    const SideAskRow = React.memo(function SideAskRow({ row, streaming }) {
+      if (row.role === 'user') {
+        return h('div', { className: 'sm-bubbleRow sm-bubbleRowUser' }, h('div', { className: 'sm-bubble sm-bubbleUser' }, row.text))
+      }
+      const hasReasoning = typeof row.reasoning === 'string' && row.reasoning.trim() !== ''
+      const empty = row.text === ''
+      return h(
+        'div',
+        { className: 'sm-bubbleRow' },
+        h(
+          'div',
+          { className: 'sm-bubble sm-bubbleAnswer' },
+          hasReasoning
+            ? h(
+                'details',
+                { className: 'sm-think', open: streaming && row.text.trim() === '' ? true : undefined },
+                h('summary', null, t('ask.thinkingLabel')),
+                h('div', { className: 'sm-thinkBody' }, row.reasoning),
+              )
+            : null,
+          empty && hasReasoning && streaming
+            ? null
+            : empty
+              ? t('ask.thinking')
+              : h('div', { className: 'sm-markdown' }, renderMarkdown(row.text)),
+        ),
+      )
+    })
+
     function SideAskBody(props) {
       const state = React.useSyncExternalStore(sideAsk.subscribe, sideAsk.get, sideAsk.get)
       const request = state.request
@@ -1340,15 +1381,57 @@ window.__ModuleLoader__.load({
         setBusy(true)
         const controller = new AbortController()
         abortRef.current = controller
-        const patchLast = (patch) => {
+
+        // Chunks arrive many times a second. Buffer them and flush at most once
+        // per frame: a long answer then re-parses its Markdown and re-renders
+        // its row once per animation frame instead of once per token.
+        const pending = { text: '', reasoning: '', frame: null }
+        const flush = () => {
+          pending.frame = null
+          if (pending.text === '' && pending.reasoning === '') return
+          const text = pending.text
+          const reasoning = pending.reasoning
+          pending.text = ''
+          pending.reasoning = ''
           setThread((current) => {
             const next = current.slice()
             const last = next[next.length - 1]
-            if (last && last.role === 'assistant') next[next.length - 1] = { ...last, ...patch(last) }
+            if (last && last.role === 'assistant') {
+              next[next.length - 1] = {
+                ...last,
+                text: last.text + text,
+                reasoning: (last.reasoning ?? '') + reasoning,
+              }
+            }
             return next
           })
         }
-        const onDelta = (delta) => patchLast((last) => ({ text: last.text + delta }))
+        const cancelFlush = () => {
+          if (pending.frame === null) return
+          if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(pending.frame)
+          else clearTimeout(pending.frame)
+          pending.frame = null
+        }
+        const schedule = () => {
+          if (pending.frame !== null) return
+          if (typeof requestAnimationFrame === 'function') pending.frame = requestAnimationFrame(flush)
+          else pending.frame = setTimeout(flush, 50)
+        }
+        const onDelta = (delta) => {
+          pending.text += delta
+          schedule()
+        }
+        const onReasoning = (delta) => {
+          pending.reasoning += delta
+          schedule()
+        }
+        // Apply whatever the last frame buffered before deciding whether the
+        // answer bubble is empty or the stream is over.
+        const settle = () => {
+          if (pending.text === '' && pending.reasoning === '') return
+          cancelFlush()
+          flush()
+        }
         try {
           // The Host answers with a plain model stream: no DSH Agent or Session
           // is created, so there is no tool surface to leak and nothing to delete
@@ -1361,9 +1444,12 @@ window.__ModuleLoader__.load({
             thread: history,
             signal: controller.signal,
             onDelta,
+            onReasoning,
           })
+          settle()
           setSyncedAt(Date.now())
         } catch (failure) {
+          settle()
           // Whatever ended it, an assistant bubble that never got any text would sit
           // there saying "正在思考…" forever — drop it instead.
           const dropEmpty = () => {
@@ -1384,6 +1470,7 @@ window.__ModuleLoader__.load({
             dropEmpty()
           }
         } finally {
+          settle()
           if (abortRef.current === controller) abortRef.current = null
           setBusy(false)
         }
@@ -1448,29 +1535,7 @@ window.__ModuleLoader__.load({
           'div',
           { className: 'sm-panelScroll', ref: scrollRef, onScroll: onPanelScroll },
           thread.map((row, index) =>
-            h(
-              'div',
-              { key: index, className: row.role === 'user' ? 'sm-bubbleRow sm-bubbleRowUser' : 'sm-bubbleRow' },
-              row.role === 'user'
-                ? h('div', { className: 'sm-bubble sm-bubbleUser' }, row.text)
-                : h(
-                    'div',
-                    { className: 'sm-bubble sm-bubbleAnswer' },
-                    row.reasoning && row.reasoning.trim() !== ''
-                      ? h(
-                          'details',
-                          { className: 'sm-think', open: busy && row.text.trim() === '' ? true : undefined },
-                          h('summary', null, t('ask.thinkingLabel')),
-                          h('div', { className: 'sm-thinkBody' }, row.reasoning),
-                        )
-                      : null,
-                    row.text.trim() === '' && row.reasoning && row.reasoning.trim() !== '' && busy
-                      ? null
-                      : row.text === ''
-                        ? t('ask.thinking')
-                        : h('div', { className: 'sm-markdown' }, renderMarkdown(row.text)),
-                  ),
-            ),
+            h(SideAskRow, { key: index, row, streaming: busy && index === thread.length - 1 }),
           ),
           error ? h('div', { className: 'sm-panelError' }, error) : null,
         ),
@@ -1628,20 +1693,25 @@ window.__ModuleLoader__.load({
       // Default to Archive on every open. Choosing permanent deletion is a
       // one-dialog decision, never a sticky destructive preference.
       const [archiveOld, setArchiveOld] = React.useState(true)
+      // State alone cannot stop a second click that lands before the re-render.
+      const runningRef = React.useRef(false)
 
       const run = async (overwrite) => {
-        if (busy) return
+        if (runningRef.current) return
+        runningRef.current = true
         setBusy(true)
         setError(null)
         let archiveError = null
         let droppedError = false
         let deletionDeferred = false
+        let childId = null
+        let promptAccepted = false
         try {
           // Read the images back before forking: a failed read must not leave a
           // half-built branch behind, and dropping an image silently is worse.
           const { parts, unreadable } = await promptPartsOf(dialog.content, dialog.text, dialog.loadImage, dialog.sessionId)
           if (unreadable > 0) throw new Error(formatTemplate(t('edit.imageFailed'), { count: unreadable }))
-          const childId = await ctx.sessions.fork({
+          childId = await ctx.sessions.fork({
             sessionId: dialog.sessionId,
             atSeq: dialog.boundary,
             // A branch keeps its own visible identity; an overwrite must read as the
@@ -1652,6 +1722,7 @@ window.__ModuleLoader__.load({
             await reference.ready
             const result = await reference.binding.session.prompt(parts, 'queue')
             if (result && result.ok === false) throw new Error(result.error?.message ?? 'prompt rejected')
+            promptAccepted = true
             ctx.uiWorkspace.openSession(childId)
           })
           if (overwrite) {
@@ -1691,8 +1762,28 @@ window.__ModuleLoader__.load({
           else if (droppedError) ui.set((state) => ({ ...state, notice: t('version.notDeleted') }))
           else if (deletionDeferred) ui.set((state) => ({ ...state, notice: t('delete.deferred') }))
         } catch (failure) {
-          setError(formatTemplate(t('version.failed'), { message: String(failure?.message ?? failure) }))
+          const reason = String(failure?.message ?? failure)
+          if (childId !== null && promptAccepted) {
+            // The branch exists and its prompt was accepted; only opening it failed.
+            setError(formatTemplate(t('version.createdNotOpened'), { id: childId, message: reason }))
+          } else if (childId !== null) {
+            // The fork exists but never received the edited prompt: remove the
+            // empty copy so a retry does not pile up orphan branches.
+            let note = formatTemplate(t('version.orphanLeft'), { id: childId })
+            try {
+              await postJson('/delete', { sessionId: childId })
+              note = t('version.orphanCleaned')
+              try { await ctx.sessions.refresh() } catch { /* catalog refresh is best effort */ }
+            } catch {
+              // Keep the note naming the leftover id.
+            }
+            setError(`${formatTemplate(t('version.failed'), { message: reason })}${note}`)
+          } else {
+            setError(formatTemplate(t('version.failed'), { message: reason }))
+          }
           setBusy(false)
+        } finally {
+          runningRef.current = false
         }
       }
 
@@ -1743,9 +1834,11 @@ window.__ModuleLoader__.load({
     function DeleteDialog({ dialog }) {
       const [busy, setBusy] = React.useState(false)
       const [error, setError] = React.useState(dialog.error || null)
+      const runningRef = React.useRef(false)
 
       const run = async () => {
-        if (busy) return
+        if (runningRef.current) return
+        runningRef.current = true
         setBusy(true)
         setError(null)
         try {
@@ -1762,6 +1855,8 @@ window.__ModuleLoader__.load({
         } catch (failure) {
           setError(formatTemplate(t('delete.failed'), { message: String(failure?.message ?? failure) }))
           setBusy(false)
+        } finally {
+          runningRef.current = false
         }
       }
 

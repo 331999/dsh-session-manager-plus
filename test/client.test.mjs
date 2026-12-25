@@ -22,6 +22,7 @@ function loadPlugin() {
     useRef: (current) => ({ current }),
     useCallback: (fn) => fn,
     useSyncExternalStore: (_subscribe, get) => get(),
+    memo: (component) => component,
   }
   const sandbox = {
     console,

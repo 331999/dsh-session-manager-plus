@@ -191,12 +191,21 @@ function conversationMessage(event) {
   return { message, checkpoint: false }
 }
 
-/** Read a Session's own events, live first, durable log second. */
+/**
+ * Read a Session's whole log, live first, durable log second.
+ *
+ * The live read is the WHOLE log (fork-inherited prefix included), not
+ * `ownEvents()`: `session.surface.nodes` covers the inherited prefix as well,
+ * so child-owned events alone would leave every inherited surface node without
+ * its event and silently drop the parent context of a live forked session.
+ */
 async function sessionEvents(ctx, sessionId) {
   const live = ctx.get('sessions')?.get(sessionId)
   if (live) {
     try {
-      return live.ownEvents()
+      if (typeof live.readEvents === 'function') return await live.readEvents()
+      if (typeof live.snapshotEvents === 'function') return live.snapshotEvents()
+      if (typeof live.ownEvents === 'function') return live.ownEvents()
     } catch {
       // fall through to the durable log
     }
@@ -223,10 +232,38 @@ async function persistedEvents(ctx, sessionId) {
 /** DSH's compaction checkpoint framing, which the panel replaces with its own. */
 const CHECKPOINT_PREAMBLE = /^This is an automatically generated checkpoint condensing an earlier span of the conversation[^\n]*\n+/u
 
+/** Event types that occupy DSH's model-visible surface (`SurfaceEventType`). */
+const SURFACE_TYPES = new Set(['system/message', 'developer/message', 'user/message', 'assistant/message', 'tool/result'])
+
+/**
+ * Replay the model-visible surface order of a durable log using DSH's
+ * `surfaceOp` rules: `append` adds the event at the tail; a `replace` swaps the
+ * inclusive `[startSeq, endSeq]` span of current nodes for its own node
+ * (compaction checkpoints and rewinds do this). Only the seq order is needed
+ * here — message interpretation stays in `conversationMessage`.
+ */
+function surfaceNodeSeqs(events) {
+  const nodes = []
+  for (const event of events) {
+    if (!event || !SURFACE_TYPES.has(event.type)) continue
+    const op = event.surfaceOp
+    if (op && typeof op === 'object' && op.op === 'replace') {
+      const start = nodes.indexOf(op.startSeq)
+      const end = nodes.indexOf(op.endSeq)
+      if (start >= 0 && end >= start) nodes.splice(start, end - start + 1, event.seq)
+      else nodes.push(event.seq)
+      continue
+    }
+    nodes.push(event.seq)
+  }
+  return nodes
+}
+
 /** Unwraps the tags that mean nothing outside their own surface. */
 function plainText(text) {
   return String(text ?? '')
     .replace(CHECKPOINT_PREAMBLE, '')
+    .replace(/<\/?compacted-summary>/gu, '')
     .replace(/<\/?summary>/gu, '')
     .replace(/<chat_selection\b[^>]*>/gu, '')
     .replace(/<\/chat_selection>/gu, '')
@@ -247,7 +284,9 @@ function surfaceTranscript(session, events, options = {}) {
   // `after` turns the same reader into a delta: only the turns this panel has not
   // seen yet, which is how a long-lived panel follows the main conversation.
   const after = typeof options.after === 'number' ? options.after : Number.NEGATIVE_INFINITY
-  const order = Array.isArray(session?.surface?.nodes) ? session.surface.nodes : null
+  const order = Array.isArray(options.order)
+    ? options.order
+    : Array.isArray(session?.surface?.nodes) ? session.surface.nodes : null
   const bySeq = new Map()
   for (const event of events) bySeq.set(event.seq, event)
   // Only completed turns belong in the background: the turn being written right
@@ -333,6 +372,50 @@ function quoteContext(events, quote) {
  */
 function liveAgent(ctx, sessionId) {
   return ctx.get('agents')?.get?.(sessionId)
+}
+
+/** Limits for the QA thread the browser hands back as conversation history. */
+const THREAD_TURNS = 12
+const THREAD_TURN_CHARS = 4_000
+const THREAD_TOTAL_CHARS = 24_000
+
+/**
+ * Normalize the client-supplied QA history into alternating user/assistant
+ * turns that every provider accepts:
+ *  - empty entries are dropped and each entry is capped;
+ *  - a leading assistant turn (a tail cut of the QA pair) is dropped;
+ *  - consecutive same-role turns are merged — the client drops an empty
+ *    assistant bubble on stop/error, which would otherwise leave two user
+ *    turns in a row;
+ *  - the newest turns win once the total budget is exceeded.
+ * @returns {{role: 'user' | 'assistant', text: string}[]}
+ */
+function normalizeThread(thread) {
+  const turns = []
+  for (const entry of thread.slice(-THREAD_TURNS)) {
+    const role = entry?.role === 'assistant' ? 'assistant' : 'user'
+    let text = typeof entry?.text === 'string' ? entry.text.trim() : ''
+    if (text === '') continue
+    if (text.length > THREAD_TURN_CHARS) text = `${text.slice(0, THREAD_TURN_CHARS)}…（已截断）`
+    const last = turns[turns.length - 1]
+    if (last && last.role === role) last.text = `${last.text}\n\n${text}`
+    else turns.push({ role, text })
+  }
+  while (turns.length > 0 && turns[0].role === 'assistant') turns.shift()
+  let total = turns.reduce((sum, turn) => sum + turn.text.length, 0)
+  while (turns.length > 0 && total > THREAD_TOTAL_CHARS) {
+    const first = turns[0]
+    const overflow = total - THREAD_TOTAL_CHARS
+    if (first.text.length <= overflow) {
+      total -= first.text.length
+      turns.shift()
+    } else {
+      first.text = `…${first.text.slice(overflow)}`
+      total = THREAD_TOTAL_CHARS
+    }
+  }
+  while (turns.length > 0 && turns[0].role === 'assistant') turns.shift()
+  return turns
 }
 
 export function apply(ctx) {
@@ -843,33 +926,53 @@ export function apply(ctx) {
             // Prefer the live Session's in-memory events: the newest turn may not
             // have reached the JSONL file yet, and the panel must see what the main
             // conversation just said. It falls back to durable storage when cold.
+            const liveSession = validSessionId(sessionId)
+              ? (ctx.get('sessions')?.get?.(sessionId) ?? ctx.get('agents')?.get?.(sessionId)?.session)
+              : undefined
             const events = validSessionId(sessionId) ? await sessionEvents(ctx, sessionId) : []
-            const digest = surfaceTranscript(ctx.get('agents')?.get?.(sessionId)?.session, events)
+            // A live session carries its own authoritative surface order. A cold
+            // log is folded the same way (append / replace) so a compacted history
+            // contributes its checkpoint plus the turns after it, not the raw
+            // pre-compaction log the model no longer sees.
+            const order = Array.isArray(liveSession?.surface?.nodes)
+              ? liveSession.surface.nodes
+              : surfaceNodeSeqs(events)
+            const digest = surfaceTranscript(liveSession, events, { order })
 
-            const messages = []
-            for (const turn of thread.slice(-12)) {
-              const role = turn?.role === 'assistant' ? 'assistant' : 'user'
-              const text = typeof turn?.text === 'string' ? turn.text.trim() : ''
-              if (text === '') continue
-              // Every assistant message must carry its provider metadata: the LLM
-              // layer reads `source.replayState` while filtering replay state per
-              // adapter, and an absent source throws there.
-              messages.push({
-                role,
-                content: [{ type: 'text', text }],
-                ...(role === 'assistant' ? { source: { kind: 'model', provider: selection.provider, model: selection.model } } : {}),
-              })
-            }
+            // Every assistant message must carry its provider metadata: the LLM
+            // layer reads `source.replayState` while filtering replay state per
+            // adapter, and an absent source throws there.
+            const messages = normalizeThread(thread).map((turn) => ({
+              role: turn.role,
+              content: [{ type: 'text', text: turn.text }],
+              ...(turn.role === 'assistant' ? { source: { kind: 'model', provider: selection.provider, model: selection.model } } : {}),
+            }))
 
             const first = []
             if (digest !== '') first.push(`【主对话最近的背景】\n${digest}`)
             if (quote !== '') {
-              const around = quoteContext(events, quote)
-              if (around !== '') first.push(`【引用文字所在的消息（整条消息，仅作上下文）】\n${around}`)
+              // The quoted row usually is already in the background digest; only
+              // carry its neighbourhood when the digest cannot show the quote
+              // (compacted away, truncated out, or before this panel's window).
+              // Otherwise the same message would travel up to three times.
+              const needle = squeeze(quote).slice(0, 60)
+              const inDigest = digest !== '' && needle !== '' && squeeze(digest).includes(needle)
+              if (!inDigest) {
+                const around = quoteContext(events, quote)
+                if (around !== '') first.push(`【引用文字所在的消息（整条消息，仅作上下文）】\n${around}`)
+              }
               first.push(`【用户在主对话中选中的文字${quoteSource === '' ? '' : `（${quoteSource}）`}】\n「${quote}」`)
             }
             first.push(`【追问】\n${question}`)
-            messages.push({ role: 'user', content: [{ type: 'text', text: first.join('\n\n') }] })
+            const prompt = first.join('\n\n')
+            const previous = messages[messages.length - 1]
+            if (previous && previous.role === 'user') {
+              // The previous question was stopped or failed before an answer
+              // arrived. Keep it in the same user turn so the history alternates.
+              previous.content[0].text = `${previous.content[0].text}\n\n${prompt}`
+            } else {
+              messages.push({ role: 'user', content: [{ type: 'text', text: prompt }] })
+            }
 
             const controller = new AbortController()
             // IncomingMessage 'close' now fires after the body was consumed, which
@@ -900,6 +1003,8 @@ export function apply(ctx) {
               for await (const chunk of stream) {
                 if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
                   emit('x', chunk.text)
+                } else if (chunk?.type === 'reasoning-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
+                  emit('r', chunk.text)
                 } else if (chunk?.type === 'finish' && chunk.reason?.kind === 'error') {
                   emit('e', `模型返回错误：${chunk.reason.failure?.message ?? 'unknown'}`)
                   break
