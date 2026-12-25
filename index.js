@@ -518,7 +518,11 @@ export function apply(ctx) {
               res.end()
             } catch (error) {
               if (!res.headersSent) return json(res, 500, { ok: false, error: String(error?.message ?? error) })
-              res.end()
+              // Bytes already went out under a 200; ending cleanly would make
+              // the browser accept a truncated file. Tear the response down so
+              // the client's fetch rejects and the attachment is reported unreadable.
+              if (typeof res.destroy === 'function') res.destroy(error)
+              else res.end()
             }
           })().catch((error) => json(res, 500, { ok: false, error: String(error?.message ?? error) }))
         },

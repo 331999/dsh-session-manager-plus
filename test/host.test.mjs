@@ -12,8 +12,11 @@ const SESSION_B = 'session-22222222-2222-4222-8222-222222222222'
 const SESSION_OTHER = 'session-33333333-3333-4333-8333-333333333333'
 
 const homes = []
+const originalDshHome = process.env.DSH_HOME
 
 afterEach(async () => {
+  if (originalDshHome === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = originalDshHome
   for (const home of homes.splice(0)) await rm(home, { recursive: true, force: true })
 })
 
@@ -98,6 +101,7 @@ function makeContext(service, liveAgents = new Map(), extras = {}) {
       if (name === 'llm') return extras.llm
       if (name === 'agentDefaultModel') return extras.defaultModel
       if (name === 'sessionPersistence') return extras.sessionPersistence
+      if (name === 'attachments') return extras.attachments
       return undefined
     },
   }
@@ -363,6 +367,8 @@ test('a live session is queued, and the next startup finishes its physical delet
   const first = makeRegistry(state)
   const liveAgents = new Map([[SESSION_A, { cancel() {} }]])
   const firstContext = makeContext(first.service, liveAgents)
+  let cancelledWith = null
+  liveAgents.set(SESSION_A, { cancel(cause) { cancelledWith = cause } })
 
   const response = await post(firstContext.routes, '/dsh-session-manager/delete', { sessionId: SESSION_A })
   assert.equal(response.status, 200)
@@ -371,6 +377,7 @@ test('a live session is queued, and the next startup finishes its physical delet
   assert.deepEqual([...state.archived], [SESSION_A])
   assert.deepEqual([...state.members], [SESSION_A, SESSION_OTHER])
   assert.equal(first.calls.stopActivity[0], true)
+  assert.deepEqual(cancelledWith, { kind: 'user' })
   assert.equal(await readFile(join(home, 'sessions', '--D-project-one--', SESSION_A, 'session.v4.jsonl.zstd'), 'utf8'), 'log---D-project-one--')
   assert.deepEqual(JSON.parse(await readFile(join(home, 'session-manager-delete-pending.json'), 'utf8')), [SESSION_A])
 
@@ -546,6 +553,52 @@ test('request-body failures answer 400 for bad JSON and 413 for an oversized bod
   assert.equal(tooLarge.status, 413)
   assert.equal(tooLarge.body.ok, false)
   assert.deepEqual([...state.archived], [])
+})
+
+test('file route streams bytes and tears the response down when a mid-stream read fails', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  const state = { archived: new Set(), members: new Set() }
+  const attachments = {
+    readFileStream() {
+      return (async function* () {
+        yield Buffer.from('abc')
+        throw new Error('disk gone')
+      })()
+    },
+  }
+  const { routes } = makeContext(makeRegistry(state).service, new Map(), { attachments })
+  const route = routes.get('/dsh-session-manager/file')
+  assert.ok(route)
+  const attachmentId = `sha256:${'a'.repeat(64)}`
+  const req = Readable.from([])
+  req.method = 'GET'
+  req.url = `/dsh-session-manager/file?attachmentId=${encodeURIComponent(attachmentId)}&name=f.txt&bytes=3`
+  const result = await new Promise((resolve) => {
+    const res = {
+      statusCode: 0,
+      headers: {},
+      headersSent: false,
+      body: '',
+      setHeader(key, value) { this.headers[key] = value },
+      write(chunk) {
+        this.headersSent = true
+        this.body += chunk.toString()
+      },
+      end() { resolve({ status: this.statusCode, headers: this.headers, body: this.body, destroyed: false }) },
+      destroy(error) {
+        this.headersSent = true
+        resolve({ status: this.statusCode, headers: this.headers, body: this.body, destroyed: true, error })
+      },
+      on() {},
+    }
+    route.handler(req, res)
+  })
+  assert.equal(result.status, 200)
+  assert.equal(result.body, 'abc')
+  assert.equal(result.destroyed, true)
+  assert.match(String(result.error?.message ?? ''), /disk gone/u)
+  assert.equal(result.headers['content-type'], 'application/octet-stream')
 })
 
 test('side-ask keeps inherited parent context on a live forked session', async () => {

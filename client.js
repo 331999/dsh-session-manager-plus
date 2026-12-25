@@ -2218,8 +2218,6 @@ window.__ModuleLoader__.load({
 .sm-dialogHint{color:var(--dsw-alias-label-secondary);font-size:13px;margin-bottom:12px}
 .sm-dialogHintSmall{font-size:12px;color:var(--dsw-alias-label-secondary);margin:10px 0 0}
 .sm-dialogNote{margin:2px 0 12px;padding:8px 10px;border-radius:8px;border:1px solid var(--dsw-alias-border-l1,transparent);background:var(--dsw-alias-bg-base);font-size:13px;color:var(--dsw-alias-label-secondary);word-break:break-all}
-.sm-dialogInput{box-sizing:border-box;width:100%;resize:vertical;min-height:120px;padding:10px 12px;border-radius:10px;border:1px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l1,#d0d3d9));background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:1.6}
-.sm-dialogInput:focus{outline:2px solid var(--dsw-alias-brand-primary,#4d6bfe);outline-offset:1px}
 .sm-dialogError{margin-top:10px;color:var(--dsw-alias-state-error-primary,#d33);font-size:13px}
 .sm-dialogActions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
 .sm-choiceList{display:flex;flex-direction:column;gap:8px}
