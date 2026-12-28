@@ -10,9 +10,9 @@
  * plain-JS Client plugin cannot declare generated Remote endpoints.
  */
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises'
+import { readFile, readdir, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, join } from 'node:path'
+import { join } from 'node:path'
 
 export const name = 'dsh-session-manager-plus'
 
@@ -58,6 +58,56 @@ async function exists(path) {
   } catch {
     return false
   }
+}
+
+/** Where the shipped JSON storage backend keeps one Session's projection cache. */
+function projectionCacheFile(home, sessionId) {
+  return join(home, 'storages', 'session_projcache', 'sessions', `${sessionId}.json`)
+}
+
+/**
+ * Remove the regenerable projection cache of one Session. The official
+ * workspace deletion removes durable history and registry references; this
+ * cache is derived data that the Session controller does not own.
+ */
+async function removeProjectionCache(home, sessionId) {
+  const file = projectionCacheFile(home, sessionId)
+  if (!(await exists(file))) return {}
+  try {
+    await rm(file, { force: true, maxRetries: 3, retryDelay: 100 })
+    return { removed: true, file }
+  } catch (error) {
+    return { warning: `投影缓存未能删除：${String(error?.message ?? error)}` }
+  }
+}
+
+/**
+ * Permanently delete one root Session through the Host's public
+ * `workspaceRegistry.deleteSession`. It returns every deleted member (root
+ * first, then subagent and side-conversation descendants).
+ */
+async function deleteThroughRegistry(registry, sessionId) {
+  if (typeof registry?.deleteSession !== 'function') {
+    throw new Error('当前宿主没有 workspaceRegistry.deleteSession，无法安全删除会话。请确认 DSH 版本为 0.4.0 或更高。')
+  }
+  const deleted = await registry.deleteSession(sessionId)
+  return Array.isArray(deleted) ? [...new Set(deleted)] : [sessionId]
+}
+
+/** The registry's definite miss for a Session that is neither live nor stored. */
+function isUnknownSessionError(error) {
+  return error?.name === 'WorkspaceUnknownSessionError' || error?.code === 'WORKSPACE_UNKNOWN_SESSION'
+}
+
+/**
+ * Deletion could not take the write lock because this or another process still
+ * holds an Agent handle. Nothing was written in that case, so it is safe to
+ * archive the Session now and finish the physical deletion on the next start.
+ */
+function isLiveConflictError(error) {
+  return error?.name === 'SessionAlreadyOwnedError'
+    || error?.name === 'WorkspaceSessionReleaseTimeoutError'
+    || error?.code === 'SESSION_ALREADY_OWNED'
 }
 
 async function readJsonBody(req, limit = 4_000_000) {
@@ -109,31 +159,13 @@ async function archivedSessionIds(home) {
   return Array.isArray(ids) ? ids : []
 }
 
-/** Every `sessions/<project-slug>/<SessionId>` directory for one id. */
-async function sessionLogDirs(home, sessionId) {
-  const root = join(home, 'sessions')
-  let entries
-  try {
-    entries = await readdir(root, { withFileTypes: true })
-  } catch {
-    return []
-  }
-  const dirs = []
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue
-    const candidate = join(root, entry.name, sessionId)
-    if (await exists(candidate)) dirs.push(candidate)
-  }
-  return dirs
-}
-
 /**
  * One-time migration cleanup for scratch Sessions created by plugin versions
  * before 1.1.0. The current side panel creates no Session at all, so an empty
  * or absent ledger is the steady state. Only ids in this plugin's own ledger
  * are touched.
  */
-async function cleanupLegacyScratch(home) {
+async function cleanupLegacyScratch(home, registry) {
   const ledger = join(home, 'session-manager-scratch.json')
   let parsed
   try {
@@ -144,26 +176,30 @@ async function cleanupLegacyScratch(home) {
   if (!Array.isArray(parsed)) return 0
   const ids = [...new Set(parsed.filter((id) => typeof id === 'string' && validSessionId(id)))]
   const remaining = []
+  let cleaned = 0
   for (const id of ids) {
-    let complete = true
-    for (const dir of await sessionLogDirs(home, id)) {
-      try {
-        await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
-      } catch {
-        complete = false
+    try {
+      await deleteThroughRegistry(registry, id)
+      const cache = await removeProjectionCache(home, id)
+      if (cache.warning) {
+        remaining.push(id)
+        continue
       }
-    }
-    if (!complete) {
+      cleaned += 1
+    } catch (error) {
+      if (isUnknownSessionError(error)) {
+        // The log is already gone; drop a leftover cache with it.
+        await removeProjectionCache(home, id)
+        cleaned += 1
+        continue
+      }
       remaining.push(id)
-      continue
     }
-    const cacheFile = join(home, 'storages', 'session_projcache', 'sessions', `${id}.json`)
-    if (await exists(cacheFile)) await rm(cacheFile, { force: true }).catch(() => {})
   }
-  if (remaining.length !== ids.length || remaining.length === 0) {
+  if (cleaned > 0) {
     await writeFile(ledger, JSON.stringify(remaining), 'utf8').catch(() => {})
   }
-  return ids.length - remaining.length
+  return cleaned
 }
 
 /**
@@ -488,6 +524,7 @@ export function apply(ctx) {
               hasLlm: Boolean(ctx.get('llm')),
               hasPersistence: Boolean(ctx.get('sessionPersistence')),
               hasAgents: Boolean(ctx.get('agents')),
+              hasDeleteApi: typeof ctx.get('workspaceRegistry')?.deleteSession === 'function',
               defaultModel: selection ? { provider: selection.provider, model: selection.model } : null,
             })
           })().catch((error) => json(res, bodyErrorStatus(error), { ok: false, error: String(error?.message ?? error) }))
@@ -552,12 +589,13 @@ export function apply(ctx) {
 
     // ---------------------------------------------------- permanent deletion
     //
-    // DSH 0.3 exposes archival and cold-session discovery, but no per-Agent
-    // disposer or delete API. A cold session is therefore moved out of the
-    // sessions tree (with rollback), then its caches and workspace references
-    // are removed. A session still held by this Host is archived immediately
-    // and recorded in a durable ledger; the startup sweep finishes its physical
-    // deletion the next time dsh starts, after the AgentHandle has been released.
+    // DSH 0.4 owns permanent deletion in `workspaceRegistry.deleteSession`: it
+    // stops live holders, takes each member's write reservation, removes the
+    // stored history (including subagent and side-conversation descendants),
+    // and cleans Workspace, archive and pin references. The plugin adds the
+    // browser route and removes the regenerable projection cache. A Session
+    // whose Agent handle is still held by this Host is archived now and queued
+    // in a durable ledger; the next `dsh` start finishes its physical deletion.
 
     const PENDING_DELETE_LEDGER = 'session-manager-delete-pending.json'
     const TRASH_DIRECTORY = 'session-manager-trash'
@@ -619,45 +657,10 @@ export function apply(ctx) {
       return Boolean(liveAgent(ctx, sessionId) || ctx.get('sessions')?.get?.(sessionId))
     }
 
-    async function sessionWasArchived(registry, home, sessionId) {
-      try {
-        if (Array.isArray(registry?.archivedSessionIds)) return registry.archivedSessionIds.includes(sessionId)
-      } catch {
-        // Fall back to the durable workspace registry file.
-      }
-      try {
-        return (await archivedSessionIds(home)).includes(sessionId)
-      } catch {
-        return false
-      }
-    }
-
-    function liveSessionRace(sessionId) {
-      const error = new Error(`会话 ${sessionId} 在删除过程中被重新载入，本次删除已取消。`)
-      error.code = 'SESSION_LIVE'
-      return error
-    }
-
     /**
-     * Keep a staging directory whose rollback failed. The startup sweep skips
-     * any staging directory carrying this marker, so the last copy of a
-     * session's logs is not wiped by the next `dsh` start.
-     */
-    async function markRecoveryCopy(trashRoot, sessionId, reasons) {
-      try {
-        await writeFile(
-          join(trashRoot, RECOVERY_MARKER),
-          `会话 ${sessionId} 的删除在回滚时失败。以下日志仍保存在这个目录里，请人工确认后再删除：\n${reasons.join('\n')}\n`,
-          'utf8',
-        )
-      } catch {
-        // Best effort; the error message already names the directory.
-      }
-    }
-
-    /**
-     * Clear garbage a crashed transaction left in the plugin's staging
-     * directory. Directories marked as recovery copies are kept for a person.
+     * Clear garbage older plugin versions left in their staging directory when
+     * they moved logs themselves. Directories marked as recovery copies are
+     * kept for a person. The DSH 0.4 deletion path no longer creates these.
      */
     async function sweepTrashDirectory(home) {
       const root = join(home, TRASH_DIRECTORY)
@@ -681,165 +684,21 @@ export function apply(ctx) {
     }
 
     /**
-     * Physically remove one session that is not loaded in this Host.
-     * @returns {{ok: true, status: number, body: object} | {ok: false, notFound: true}}
+     * Delete one root Session through the public registry API and drop the
+     * regenerable projection cache of every member the registry reports gone.
      */
-    async function deleteColdSession(home, sessionId) {
-      const dirs = await sessionLogDirs(home, sessionId)
-      const cacheFiles = []
-      const cacheFile = join(home, 'storages', 'session_projcache', 'sessions', `${sessionId}.json`)
-      if (await exists(cacheFile)) cacheFiles.push(cacheFile)
-
+    async function deleteByRegistry(home, sessionId) {
       const registry = ctx.get('workspaceRegistry')
-      const allWorkspaces = registry?.list?.() ?? []
-      const workspaces = allWorkspaces.filter((workspace) =>
-        typeof workspace?.detachSession === 'function'
-        && (!Array.isArray(workspace.sessionIds) || workspace.sessionIds.includes(sessionId)))
-      const wasArchived = await sessionWasArchived(registry, home, sessionId)
-      if (dirs.length === 0 && cacheFiles.length === 0 && workspaces.length === 0 && !wasArchived) {
-        return { ok: false, notFound: true }
-      }
-      if (sessionIsLive(sessionId)) throw liveSessionRace(sessionId)
-
-      // Archive first so the session disappears from the sidebar before any
-      // files move. The public registry write is the only durable visibility
-      // switch; a filesystem-only deletion would leave an unopenable row.
-      let archivedByUs = false
-      if (dirs.length > 0 && !wasArchived) {
-        if (typeof registry?.archiveSession !== 'function') {
-          throw new Error('当前宿主没有 workspaceRegistry.archiveSession，无法安全删除会话。')
-        }
-        await registry.archiveSession(sessionId, { stopActivity: true })
-        archivedByUs = true
-      }
-      if (sessionIsLive(sessionId)) {
-        if (archivedByUs) await registry?.unarchiveSession?.(sessionId).catch(() => {})
-        throw liveSessionRace(sessionId)
-      }
-
-      // Stage a same-volume rename first. Nothing is irreversibly removed until
-      // every log directory is out of the sessions tree, and a failure while
-      // moving puts everything back and restores the archive state.
-      const trashRoot = join(home, TRASH_DIRECTORY, `delete-${sessionId}-${randomUUID()}`)
-      await mkdir(trashRoot, { recursive: true })
-      const moved = []
-      /** Put staged log directories back and report the ones that failed. */
-      const restoreMoved = async () => {
-        const failed = []
-        for (const item of [...moved].reverse()) {
-          try {
-            await rename(item.to, item.from)
-          } catch (restoreError) {
-            failed.push({ item, restoreError })
-          }
-        }
-        return failed
-      }
-      try {
-        for (const [index, dir] of dirs.entries()) {
-          const target = join(trashRoot, `${index}-${basename(dir)}`)
-          await rename(dir, target)
-          moved.push({ from: dir, to: target })
-        }
-      } catch (error) {
-        const failed = await restoreMoved()
-        if (archivedByUs) await registry?.unarchiveSession?.(sessionId).catch(() => {})
-        if (failed.length === 0) {
-          await rm(trashRoot, { recursive: true, force: true }).catch(() => {})
-          throw error
-        }
-        // Never delete the staging copy when its restore failed: it is now the
-        // only remaining copy of this session's logs.
-        const reasons = failed.map(({ item, restoreError }) =>
-          `会话日志回滚失败（${item.from}）：${String(restoreError?.message ?? restoreError)}`)
-        await markRecoveryCopy(trashRoot, sessionId, reasons)
-        throw new Error(
-          `会话日志回滚未完成：${reasons.join('；')}。日志仍保存在 ${trashRoot}，请人工恢复。原因：${String(error?.message ?? error)}`,
-        )
-      }
-
-      const warnings = []
+      const deleted = await deleteThroughRegistry(registry, sessionId)
       const removedCaches = []
-      // Detach the id from every workspace that still accounts for it. If the
-      // registry refuses a detach, restore references, log directories and the
-      // previous archive state rather than leave a half-deleted session.
-      const detached = []
-      try {
-        for (const workspace of workspaces) {
-          await workspace.detachSession(sessionId)
-          detached.push(workspace)
-        }
-      } catch (error) {
-        // Restore the log directories before the workspace references. A
-        // rollback that cannot finish keeps the staging directory instead of
-        // deleting the only remaining copy of the logs.
-        const failed = await restoreMoved()
-        for (const workspace of detached.reverse()) {
-          try {
-            if (typeof workspace.attachSession === 'function') await workspace.attachSession(sessionId)
-          } catch (restoreError) {
-            warnings.push(`工作区引用回滚失败（${workspace.id}）：${String(restoreError?.message ?? restoreError)}`)
-          }
-        }
-        if (archivedByUs) await registry?.unarchiveSession?.(sessionId).catch(() => {})
-        for (const { item, restoreError } of failed) {
-          warnings.push(`会话日志回滚失败（${item.from}）：${String(restoreError?.message ?? restoreError)}`)
-        }
-        const keep = failed.length > 0
-        if (keep) await markRecoveryCopy(trashRoot, sessionId, warnings)
-        else await rm(trashRoot, { recursive: true, force: true }).catch(() => {})
-        const message = !keep && warnings.length === 0
-          ? `已回滚：${String(error?.message ?? error)}`
-          : `部分回滚需要人工检查：${warnings.join('；')}${keep ? `。未能恢复的会话日志仍保存在 ${trashRoot}` : ''}`
-        const failure = error instanceof Error ? error : new Error(String(error))
-        failure.message = message
-        throw failure
+      const warnings = []
+      for (const id of deleted) {
+        if (typeof id !== 'string' || !validSessionId(id)) continue
+        const result = await removeProjectionCache(home, id)
+        if (result.removed) removedCaches.push(result.file)
+        else if (result.warning) warnings.push(result.warning)
       }
-
-      // Projection caches are regenerable: remove them only after the log move
-      // and the workspace detach committed, so a rollback above leaves the
-      // session intact (caches included).
-      for (const file of cacheFiles) {
-        try {
-          await rm(file, { force: true, maxRetries: 3, retryDelay: 100 })
-          removedCaches.push(file)
-        } catch (error) {
-          warnings.push(`投影缓存未能删除：${String(error?.message ?? error)}`)
-        }
-      }
-
-      let unarchived = false
-      try {
-        if (typeof registry?.unarchiveSession === 'function') {
-          await registry.unarchiveSession(sessionId)
-          unarchived = true
-        }
-      } catch (error) {
-        warnings.push(`归档记录未能移除：${String(error?.message ?? error)}`)
-      }
-
-      let trashRemoved = false
-      try {
-        await rm(trashRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
-        trashRemoved = true
-      } catch (error) {
-        warnings.push(`回收站目录未能清空（${trashRoot}）：${String(error?.message ?? error)}`)
-      }
-
-      return {
-        ok: true,
-        status: 200,
-        body: {
-          ok: true,
-          deferred: false,
-          sessionId,
-          removed: [...dirs, ...removedCaches],
-          detached: detached.map((workspace) => workspace.id),
-          unarchived,
-          trashRemoved,
-          ...(warnings.length === 0 ? {} : { warnings }),
-        },
-      }
+      return { deleted, removedCaches, warnings }
     }
 
     async function deferLiveDeletion(home, sessionId) {
@@ -885,21 +744,37 @@ export function apply(ctx) {
       deleting.add(sessionId)
       try {
         const home = harnessHome()
-        if (sessionIsLive(sessionId)) return await deferLiveDeletion(home, sessionId)
-        try {
-          const result = await deleteColdSession(home, sessionId)
-          if (result.notFound) {
-            return { status: 404, body: { ok: false, error: '找不到这个会话的日志、缓存或工作区记录。' } }
+        const registry = ctx.get('workspaceRegistry')
+        if (typeof registry?.deleteSession !== 'function') {
+          return {
+            status: 503,
+            body: { ok: false, error: '当前宿主没有 workspaceRegistry.deleteSession，无法安全删除会话。请确认 DSH 版本为 0.4.0 或更高。' },
           }
+        }
+        try {
+          const result = await deleteByRegistry(home, sessionId)
           try {
             await removePendingDelete(home, sessionId)
           } catch {
-            // A stale id left in the ledger is harmless: the startup sweep treats
-            // an already-deleted session as a successful no-op.
+            // A stale id left in a corrupt ledger is harmless: deletion already
+            // succeeded, and later ledger writes must not overwrite its proof.
           }
-          return result
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              deferred: false,
+              sessionId,
+              deleted: result.deleted,
+              removed: result.removedCaches,
+              ...(result.warnings.length === 0 ? {} : { warnings: result.warnings }),
+            },
+          }
         } catch (error) {
-          if (error?.code === 'SESSION_LIVE') return await deferLiveDeletion(home, sessionId)
+          if (isUnknownSessionError(error)) {
+            return { status: 404, body: { ok: false, error: '找不到这个会话的日志、缓存或工作区记录。' } }
+          }
+          if (isLiveConflictError(error)) return await deferLiveDeletion(home, sessionId)
           return { status: 500, body: { ok: false, error: `删除失败：${String(error?.message ?? error)}` } }
         }
       } catch (error) {
@@ -928,12 +803,18 @@ export function apply(ctx) {
       for (const sessionId of ids) {
         if (sessionIsLive(sessionId)) continue
         try {
-          const result = await deleteColdSession(home, sessionId)
-          if (result.ok || result.notFound) {
-            await removePendingDelete(home, sessionId)
-            cleaned += 1
+          try {
+            await deleteByRegistry(home, sessionId)
+          } catch (error) {
+            if (!isUnknownSessionError(error)) throw error
+            // The log is already gone; finish by dropping a leftover cache and
+            // the queue entry so an old ledger cannot linger forever.
+            await removeProjectionCache(home, sessionId)
           }
+          await removePendingDelete(home, sessionId)
+          cleaned += 1
         } catch (error) {
+          if (isLiveConflictError(error)) continue
           ctx.logger?.warn?.(`[session-manager] could not finish deleting ${sessionId}: ${String(error?.message ?? error)}`)
         }
       }
@@ -986,7 +867,14 @@ export function apply(ctx) {
             const messages = normalizeThread(thread).map((turn) => ({
               role: turn.role,
               content: [{ type: 'text', text: turn.text }],
-              ...(turn.role === 'assistant' ? { source: { kind: 'model', provider: selection.provider, model: selection.model } } : {}),
+              ...(turn.role === 'assistant'
+                ? {
+                    // DSH 0.4's RequestMessage expects a durable identity on
+                    // assistant-role history in addition to its model source.
+                    id: `session-manager-${randomUUID()}`,
+                    source: { kind: 'model', provider: selection.provider, model: selection.model },
+                  }
+                : {}),
             }))
 
             const first = []
@@ -1121,7 +1009,7 @@ export function apply(ctx) {
       void sweepPendingDeletions(harnessHome()).catch((error) => {
         ctx.logger?.warn?.(`[session-manager] pending deletion sweep failed: ${String(error?.message ?? error)}`)
       })
-      void cleanupLegacyScratch(harnessHome()).then((cleaned) => {
+      void cleanupLegacyScratch(harnessHome(), ctx.get('workspaceRegistry')).then((cleaned) => {
         if (cleaned > 0) ctx.logger?.info?.(`[session-manager] cleaned ${cleaned} leftover temp-ask session(s)`)
       }).catch(() => {})
     })

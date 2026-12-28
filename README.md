@@ -4,7 +4,9 @@
 
 DeepSeek Harness（DSH）Web 界面的插件。装上之后，会话里多出四个能力：**就地改历史提问**、**划选即引用 / 引用追问**、**用完即删的旁路追问面板**、**彻底删除会话**。
 
-本仓库是 **1.1.0 独立维护版（fork）**：[`331999/dsh-session-manager-plus`](https://github.com/331999/dsh-session-manager-plus)。它基于上游 [`335555/dsh-session-manager-plus`](https://github.com/335555/dsh-session-manager-plus) 的 `fb79663` 提交，适配并验证于 **DSH 0.3.0-rc.2 / Web profile**。独立版与上游分开维护，不承诺跟随上游发布。
+本仓库是 **1.2.0 独立维护版（fork）**：[`331999/dsh-session-manager-plus`](https://github.com/331999/dsh-session-manager-plus)。它基于上游 [`335555/dsh-session-manager-plus`](https://github.com/335555/dsh-session-manager-plus) 的 `fb79663` 提交，适配并验证于 **DSH 0.4.0-rc.1 / Web profile**。独立版与上游分开维护，不承诺跟随上游发布。
+
+> **1.2.0 更新**：升级到 DSH `^0.4.0-rc.1`。彻底删除改用 DSH 官方的 `workspaceRegistry.deleteSession`，投影缓存仍由本插件清理；同时补齐输入引用编解码器、消息历史格式和插槽依赖适配。
 
 ---
 
@@ -17,7 +19,7 @@ dsh plugin --profile web add github:331999/dsh-session-manager-plus
 ```
 
 然后重开 `dsh web`（客户端代码要重新加载）。本机开发/调试也可以改用本地链接：`dsh plugin --profile web add link:D:/vscode/dsh-session-manager-plus`。
-上游 `335555/dsh-session-manager-plus` 是此 fork 的来源，不包含 1.1.0 的 DSH 0.3 兼容修复。
+上游 `335555/dsh-session-manager-plus` 是此 fork 的来源，不包含 1.2.0 的 DSH 0.4 兼容更新。
 
 卸载：
 
@@ -52,7 +54,7 @@ dsh plugin --profile web remove dsh-session-manager-plus
 
 ### 2. 划选 → 引用 / 引用追问
 
-选中对话里的任意文字时，DSH 0.3 自带的浮动条提供 **引用文本**；插件在同一条浮条上追加 **引用追问**，不再另画一条重复的工具条：
+选中对话里的任意文字时，DSH 自带的浮动条提供 **引用文本**；插件在同一条浮条上追加 **引用追问**，不再另画一条重复的工具条：
 
 - **引用文本**：使用 DSH 原生引用，把选中的文字作为引用块放进输入框；
 - **引用追问**：直接把这段原文带进右侧追问面板（见下一条）。
@@ -95,9 +97,9 @@ dsh plugin --profile web remove dsh-session-manager-plus
 
 ![会话菜单](docs/images/4-delete-menu.png)
 
-它会先把会话归档、再删掉日志目录和投影缓存、解除工作区引用并清理归档记录——不是"从列表里藏起来"。日志目录先按事务改名到插件回收站；移动或解除引用失败时会恢复日志、归档状态和工作区引用。如果回滚本身也失败（例如原路径被占用），未恢复的日志会留在回收站里的恢复目录（含 `RECOVERY.txt` 标记），错误信息会给出路径，之后的启动也不会自动清掉它，需人工恢复后再删除。
+它会通过 DSH 官方的 `workspaceRegistry.deleteSession` 永久删除会话（含子代理和侧边对话），由 DSH 负责日志、写锁、工作区引用、归档与置顶记录的一致性，并停止正在运行的工作；插件随后清理该会话及其后代可再生的投影缓存。它不是"从列表里藏起来"。
 
-如果会话正开在某个标签页或进程里，DSH 0.3 没有公开的单 Agent 卸载接口。确认删除后，插件会**立即归档并向待删除队列写入持久记录**，当前 `dsh` 进程退出、下次启动时会自动完成日志、投影缓存和会话记录的物理删除；你不需要重启后再手动操作一遍。
+如果会话仍被当前 `dsh` 进程持有的 Agent handle 占用，官方 API 会安全拒绝这次删除而不写入任何数据。确认删除后，插件会**立即归档并向待删除队列写入持久记录**，当前 `dsh` 进程退出、下次启动时会自动完成日志、投影缓存和会话记录的物理删除；你不需要重启后再手动操作一遍。
 
 ## 一点实现说明
 
@@ -128,8 +130,8 @@ dsh plugin --profile web remove dsh-session-manager-plus
 
 ## 已知限制
 
-- 在 **DSH 0.3.0-rc.2 + Web profile** 上验证；声明支持 `^0.3.0-rc.2`，更早版本不在此修复版的支持范围内。
-- 仍被当前 `dsh` 进程占用的会话无法在同一进程内释放其 `AgentHandle`：界面会立刻归档隐藏，磁盘清理在下次启动时自动完成。
+- 在 **DSH 0.4.0-rc.1 + Web profile** 上验证；声明支持 `^0.4.0-rc.1`，更早版本不在此修复版的支持范围内。
+- 仍被当前 `dsh` 进程持有的 Agent handle 占用的会话无法在同一进程内释放：界面会立刻归档隐藏，磁盘清理在下次启动时自动完成。冷会话由官方 API 直接删除。
 - 「覆盖」在 DSH 里需要先 fork 出一个同题的新会话，再由新会话接管；旧会话按上面的选项归档或彻底删除，不会原地修改原始事件日志。
 - 旁路追问面板按设计不调用任何工具，也不能读文件；需要工具或脚本操作请回到主对话。面板线程不跨页面刷新保留，关闭标签页即丢弃。
 - 「彻底删除」处理的是 DSH 自己的会话日志、投影缓存、工作区引用和归档记录；其他插件按会话另存的数据（例如 rewind 快照、上下文分片）不在它的清理范围内。
@@ -143,13 +145,16 @@ dsh plugin --profile web remove dsh-session-manager-plus
 .
 ├── index.js          # Host 半边：HTTP 路由（删除、无盘追问流、文件转发）
 ├── client.js         # 浏览器半边：气泡、编辑器、面板、菜单、对话框
-├── test/host.test.mjs # 删除事务/回滚/延迟清理、旧版临时会话迁移、追问上下文回归
+├── test/host.test.mjs # 官方删除/延迟清理、旧版临时会话迁移、追问上下文回归
 ├── test/client.test.mjs # 客户端插槽注册回归（无渲染 vm harness）
 ├── cordis.patch.yml  # 把插件挂进 profile
 ├── icon.svg
 ├── locale/{zh,en}.json
-└── docs/images/      # README 截图
+├── docs/images/      # README 截图
+└── DEVELOPMENT.md    # 开发文档：架构、接口约束、调试与发布
 ```
+
+完整的架构说明、Host/Client 数据流、DSH 0.4 接口约束、测试与发布流程见 [DEVELOPMENT.md](DEVELOPMENT.md)。
 
 Host 半边在 `webServer` 上开同源路由；浏览器半边通过 `window.__ModuleLoader__` 加载，往 `conversation.chat.node`、`conversation.composer.dock`、`shell.overlay`、`sidebar.workspaces.session.menu.item`、`sidebar.right.pane.tab` 这些插槽里挂组件。
 
@@ -164,11 +169,11 @@ Host 半边在 `webServer` 上开同源路由；浏览器半边通过 `window.__
 A DeepSeek Harness (Web GUI) plugin that makes a session editable and disposable:
 
 - **Edit a past prompt in place** — overwrite the session or fork a branch from that turn.
-- **Select text → Quote / Ask aside** — DSH 0.3's native selection pill offers **Quote text**; the plugin adds **Quoted ask** to that same pill. Whole user messages also have a plugin **Quote** action that inserts a structured `<chat_selection>` chip.
+- **Select text → Quote / Ask aside** — DSH's native selection pill offers **Quote text**; the plugin adds **Quoted ask** to that same pill. Whole user messages also have a plugin **Quote** action that inserts a structured `<chat_selection>` chip.
 - **Temp-ask panel** — a diskless side conversation that carries the main conversation's *compacted* context (summary + post-compaction turns), re-reads the latest live transcript, streams Markdown, and keeps its QA thread only in the tab's JavaScript memory. It creates no DSH Session, loads no tools, and vanishes when the tab closes or the page refreshes.
-- **Permanent delete** — archives a session, then removes its log and projection cache, detaches workspace references, and clears the archive record. A transactional staging directory makes failures roll back. A session still held by the current process is archived immediately and queued for automatic physical cleanup on the next `dsh` start.
+- **Permanent delete** — calls DSH's official `workspaceRegistry.deleteSession` for the session and its descendants (stored history, write locks, workspace references, archive and pin records), then removes their regenerable projection caches. A session whose Agent handle is still held by the current process is archived immediately and queued for automatic physical cleanup on the next `dsh` start.
 
-Version 1.1.0 is an independently maintained fork at [331999/dsh-session-manager-plus](https://github.com/331999/dsh-session-manager-plus), forked from [335555/dsh-session-manager-plus](https://github.com/335555/dsh-session-manager-plus) at `fb79663`. It is adapted and verified for DSH 0.3.0-rc.2 (Web profile); its `engines.dsh` range is `^0.3.0-rc.2`. MIT licensed.
+Version 1.2.0 is an independently maintained fork at [331999/dsh-session-manager-plus](https://github.com/331999/dsh-session-manager-plus), forked from [335555/dsh-session-manager-plus](https://github.com/335555/dsh-session-manager-plus) at `fb79663`. It is adapted and verified for DSH 0.4.0-rc.1 (Web profile); its `engines.dsh` range is `^0.4.0-rc.1`. MIT licensed.
 
 ---
 

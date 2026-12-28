@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -41,31 +41,63 @@ async function makeSession(home, id, { cache = true } = {}) {
   }
 }
 
-function makeRegistry(state, { failDetach = false } = {}) {
-  const calls = { archive: 0, unarchive: 0, detach: 0, attach: 0, stopActivity: [] }
-  const workspace = {
-    id: 'workspace-1',
-    get sessionIds() { return [...state.members] },
-    async detachSession(id) {
-      calls.detach += 1
-      if (failDetach) throw new Error('simulated detach failure')
-      state.members.delete(id)
-    },
-    async attachSession(id) {
-      calls.attach += 1
-      state.members.add(id)
-    },
+async function fileExists(path) {
+  try {
+    await stat(path)
+    return true
+  } catch {
+    return false
   }
-  const unrelated = {
-    id: 'workspace-2',
-    sessionIds: [SESSION_OTHER],
-    async detachSession() { assert.fail('unrelated workspace must not be detached') },
-  }
+}
+
+/**
+ * Simulate the DSH 0.4 workspace registry's permanent-delete surface:
+ * `deleteSession` removes stored logs, Workspace accounting, archive and pin
+ * refs, and returns every deleted member (root first). `live` models a member
+ * whose Agent handle still owns the write lock.
+ */
+function makeRegistry(home, state, { live = new Set(), failWith, descendants = new Map() } = {}) {
+  const calls = { delete: 0, archive: 0, unarchive: 0, stopActivity: [] }
   return {
     calls,
     service: {
       get archivedSessionIds() { return [...state.archived] },
-      list() { return [workspace, unrelated] },
+      async deleteSession(id) {
+        calls.delete += 1
+        if (failWith) throw failWith
+        if (live.has(id)) {
+          const error = new Error(`session '${id}' is already owned`)
+          error.name = 'SessionAlreadyOwnedError'
+          throw error
+        }
+        let found = state.archived.has(id) || state.members.has(id)
+        const root = join(home, 'sessions')
+        let projects = []
+        try {
+          projects = await readdir(root, { withFileTypes: true })
+        } catch {
+          // No session tree at all: rely on the in-memory registry state.
+        }
+        for (const project of projects) {
+          if (!project.isDirectory()) continue
+          const dir = join(root, project.name, id)
+          if (await fileExists(dir)) {
+            found = true
+            await rm(dir, { recursive: true, force: true })
+          }
+        }
+        if (!found) {
+          const error = new Error(`cannot delete session '${id}': no such session`)
+          error.name = 'WorkspaceUnknownSessionError'
+          throw error
+        }
+        const deleted = [id, ...(descendants.get(id) ?? [])]
+        for (const member of deleted) {
+          state.members.delete(member)
+          state.archived.delete(member)
+        }
+        return deleted
+      },
       async archiveSession(id, options = {}) {
         calls.archive += 1
         calls.stopActivity.push(options.stopActivity === true)
@@ -148,29 +180,27 @@ async function waitFor(predicate, { timeout = 4000, interval = 25 } = {}) {
   }
 }
 
-test('a cold session is archived, moved out with its cache, detached and unarchived', async () => {
+test('a cold session is deleted through workspaceRegistry.deleteSession and its cache is removed', async () => {
   const home = await makeHome()
   process.env.DSH_HOME = home
   await makeSession(home, SESSION_A)
   const state = { archived: new Set(), members: new Set([SESSION_A, SESSION_OTHER]) }
-  const { calls, service } = makeRegistry(state)
+  const { calls, service } = makeRegistry(home, state)
   const { routes } = makeContext(service)
 
   const response = await post(routes, '/dsh-session-manager/delete', { sessionId: SESSION_A })
   assert.equal(response.status, 200)
   assert.equal(response.body.ok, true)
   assert.equal(response.body.deferred, false)
-  assert.equal(response.body.removed.length, 3)
-  assert.deepEqual(response.body.detached, ['workspace-1'])
-  assert.equal(calls.archive, 1)
-  assert.equal(calls.detach, 1)
-  assert.equal(calls.unarchive, 1)
+  assert.deepEqual(response.body.deleted, [SESSION_A])
+  assert.deepEqual(response.body.removed, [join(home, 'storages', 'session_projcache', 'sessions', `${SESSION_A}.json`)])
+  assert.equal(calls.delete, 1)
+  assert.equal(calls.archive, 0)
   assert.deepEqual([...state.members], [SESSION_OTHER])
   assert.deepEqual([...state.archived], [])
   await assert.rejects(readFile(join(home, 'sessions', '--D-project-one--', SESSION_A, 'session.v4.jsonl.zstd'), 'utf8'))
   await assert.rejects(readFile(join(home, 'sessions', '--D-project-two--', SESSION_A, 'session.v4.jsonl.zstd'), 'utf8'))
   await assert.rejects(readFile(join(home, 'storages', 'session_projcache', 'sessions', `${SESSION_A}.json`), 'utf8'))
-  await assert.rejects(readFile(join(home, 'session-manager-trash'), 'utf8'))
 
   // A repeated request is an honest not-found, never a destructive second pass.
   const repeated = await post(routes, '/dsh-session-manager/delete', { sessionId: SESSION_A })
@@ -178,73 +208,69 @@ test('a cold session is archived, moved out with its cache, detached and unarchi
   assert.equal(repeated.body.ok, false)
 })
 
-test('a failed workspace detach rolls back the log directories and archive state', async () => {
+test('a failed registry deletion is reported without archiving or queueing anything', async () => {
   const home = await makeHome()
   process.env.DSH_HOME = home
   await makeSession(home, SESSION_A)
   const state = { archived: new Set(), members: new Set([SESSION_A]) }
-  const { service } = makeRegistry(state, { failDetach: true })
+  const failure = new Error('simulated delete failure')
+  failure.name = 'WorkspaceSessionDeleteFailedError'
+  const { service } = makeRegistry(home, state, { failWith: failure })
   const { routes } = makeContext(service)
 
   const response = await post(routes, '/dsh-session-manager/delete', { sessionId: SESSION_A })
   assert.equal(response.status, 500)
   assert.equal(response.body.ok, false)
-  assert.match(response.body.error, /回滚/)
+  assert.match(response.body.error, /simulated delete failure/u)
   assert.deepEqual([...state.members], [SESSION_A])
   assert.deepEqual([...state.archived], [])
+  await assert.rejects(readFile(join(home, 'session-manager-delete-pending.json'), 'utf8'))
   const one = await readFile(join(home, 'sessions', '--D-project-one--', SESSION_A, 'session.v4.jsonl.zstd'), 'utf8')
   const two = await readFile(join(home, 'sessions', '--D-project-two--', SESSION_A, 'session.v4.jsonl.zstd'), 'utf8')
   assert.equal(one, 'log---D-project-one--')
   assert.equal(two, 'log---D-project-two--')
+  assert.equal(await readFile(join(home, 'storages', 'session_projcache', 'sessions', `${SESSION_A}.json`), 'utf8'), '{}')
 })
 
-test('a rollback that cannot restore a log directory keeps the staged copy instead of deleting it', async () => {
+test('delete reports unavailable instead of falling back to unsafe filesystem writes', async () => {
   const home = await makeHome()
   process.env.DSH_HOME = home
   await makeSession(home, SESSION_A)
-  const state = { archived: new Set(), members: new Set([SESSION_A]) }
-  const { service } = makeRegistry(state, { failDetach: true })
-  // Block the restore of one project's log directory: once the transaction has
-  // moved it away, put a non-empty directory back at its original path. The
-  // other project's directory can be restored; this one must survive in trash.
-  const workspace = service.list()[0]
-  workspace.detachSession = async () => {
-    const blocked = join(home, 'sessions', '--D-project-one--', SESSION_A)
-    await mkdir(blocked, { recursive: true })
-    await writeFile(join(blocked, 'blocker.txt'), 'occupied', 'utf8')
-    throw new Error('simulated detach failure')
+  const legacyRegistry = {
+    get archivedSessionIds() { return [] },
+    async archiveSession() {},
   }
+  const { routes } = makeContext(legacyRegistry)
+
+  const response = await post(routes, '/dsh-session-manager/delete', { sessionId: SESSION_A })
+  assert.equal(response.status, 503)
+  assert.equal(response.body.ok, false)
+  assert.match(response.body.error, /workspaceRegistry\.deleteSession/u)
+  assert.equal(await readFile(join(home, 'sessions', '--D-project-one--', SESSION_A, 'session.v4.jsonl.zstd'), 'utf8'), 'log---D-project-one--')
+})
+
+test('a deleted Session also removes the projection caches of its descendant Sessions', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  await makeSession(home, SESSION_A)
+  const child = 'session-55555555-5555-4555-8555-555555555555'
+  await makeSession(home, child)
+  const state = { archived: new Set(), members: new Set([SESSION_A, child, SESSION_OTHER]) }
+  const { service } = makeRegistry(home, state, { descendants: new Map([[SESSION_A, [child]]]) })
   const { routes } = makeContext(service)
 
   const response = await post(routes, '/dsh-session-manager/delete', { sessionId: SESSION_A })
-  assert.equal(response.status, 500)
-  assert.equal(response.body.ok, false)
-  assert.match(response.body.error, /部分回滚需要人工检查/)
-  assert.match(response.body.error, /未能恢复的会话日志仍保存在/)
-  assert.match(response.body.error, /session-manager-trash/)
-  // The directory that could be restored is back in the sessions tree.
-  const two = await readFile(join(home, 'sessions', '--D-project-two--', SESSION_A, 'session.v4.jsonl.zstd'), 'utf8')
-  assert.equal(two, 'log---D-project-two--')
-  // The one that could not be restored is still staged, with a recovery marker.
-  const trashRoot = join(home, 'session-manager-trash')
-  const staged = (await readdir(trashRoot, { withFileTypes: true })).filter((entry) => entry.isDirectory())
-  assert.equal(staged.length, 1)
-  const stagedDir = join(trashRoot, staged[0].name)
-  assert.match(await readFile(join(stagedDir, 'RECOVERY.txt'), 'utf8'), /人工/)
-  const stagedChildren = await readdir(stagedDir, { withFileTypes: true })
-  const logDir = stagedChildren.find((entry) => entry.isDirectory())
-  assert.ok(logDir)
-  const stagedLog = join(stagedDir, logDir.name, 'session.v4.jsonl.zstd')
-  assert.equal(await readFile(stagedLog, 'utf8'), 'log---D-project-one--')
-  // Caches are removed only after a committed detach, so the rollback left them.
-  assert.equal(await readFile(join(home, 'storages', 'session_projcache', 'sessions', `${SESSION_A}.json`), 'utf8'), '{}')
-
-  // A later `dsh` start sweeps crashed-transaction garbage but leaves the
-  // marked recovery copy alone.
-  makeContext(makeRegistry(state).service, new Map())
-  await new Promise((resolve) => setTimeout(resolve, 80))
-  assert.match(await readFile(join(stagedDir, 'RECOVERY.txt'), 'utf8'), /人工/)
-  assert.equal(await readFile(stagedLog, 'utf8'), 'log---D-project-one--')
+  assert.equal(response.status, 200)
+  assert.equal(response.body.deferred, false)
+  assert.deepEqual(response.body.deleted, [SESSION_A, child])
+  assert.deepEqual(new Set(response.body.removed), new Set([
+    join(home, 'storages', 'session_projcache', 'sessions', `${SESSION_A}.json`),
+    join(home, 'storages', 'session_projcache', 'sessions', `${child}.json`),
+  ]))
+  assert.deepEqual([...state.members], [SESSION_OTHER])
+  for (const id of [SESSION_A, child]) {
+    await assert.rejects(readFile(join(home, 'storages', 'session_projcache', 'sessions', `${id}.json`), 'utf8'))
+  }
 })
 
 test('a corrupt pending-delete ledger is left untouched and loses no queued work', async () => {
@@ -255,7 +281,7 @@ test('a corrupt pending-delete ledger is left untouched and loses no queued work
   await writeFile(ledger, corrupt, 'utf8')
   const state = { archived: new Set(), members: new Set() }
   const liveAgents = new Map([[SESSION_A, { cancel() {} }]])
-  const { service } = makeRegistry(state)
+  const { service } = makeRegistry(home, state, { live: new Set([SESSION_A]) })
   const { routes } = makeContext(service, liveAgents)
 
   const failed = await post(routes, '/dsh-session-manager/delete', { sessionId: SESSION_A })
@@ -281,14 +307,10 @@ test('ungrouped legacy and imported session ids can be deleted (not only session
   // a registered workspace — those are the rows shown under "未分组".
   const legacyId = '0015cc7b-0fb4-44ff-a5f4-cac6c40030a4'
   const importedId = 'studymate-qa-8609f0f8-e468-4d09-9465-74d7fdbea705'
-  // The imported row was already archived (e.g. by an earlier delete attempt
-  // or from the menu); deleting it must also clear that archive record.
   const state = { archived: new Set([importedId]), members: new Set() }
-  const { calls, service } = makeRegistry(state)
+  const { calls, service } = makeRegistry(home, state)
   for (const id of [legacyId, importedId]) {
-    const dir = join(home, 'sessions', '--C-Users-ZhuanZ-StudyMate--', id)
-    await mkdir(dir, { recursive: true })
-    await writeFile(join(dir, 'session.v4.jsonl.zstd'), 'log', 'utf8')
+    await makeSession(home, id)
     const cache = join(home, 'storages', 'session_projcache', 'sessions', `${id}.json`)
     await mkdir(dirname(cache), { recursive: true })
     await writeFile(cache, '{}', 'utf8')
@@ -299,48 +321,54 @@ test('ungrouped legacy and imported session ids can be deleted (not only session
   assert.equal(legacy.status, 200)
   assert.equal(legacy.body.ok, true)
   assert.equal(legacy.body.deferred, false)
-  assert.deepEqual(legacy.body.detached, [])
-  await assert.rejects(readFile(join(home, 'sessions', '--C-Users-ZhuanZ-StudyMate--', legacyId, 'session.v4.jsonl.zstd'), 'utf8'))
+  assert.deepEqual(legacy.body.deleted, [legacyId])
+  await assert.rejects(readFile(join(home, 'sessions', '--D-project-one--', legacyId, 'session.v4.jsonl.zstd'), 'utf8'))
   await assert.rejects(readFile(join(home, 'storages', 'session_projcache', 'sessions', `${legacyId}.json`), 'utf8'))
 
   const imported = await post(routes, '/dsh-session-manager/delete', { sessionId: importedId })
   assert.equal(imported.status, 200)
   assert.equal(imported.body.ok, true)
-  assert.equal(imported.body.unarchived, true)
+  assert.equal(imported.body.deferred, false)
   assert.deepEqual([...state.archived], [])
-  await assert.rejects(readFile(join(home, 'sessions', '--C-Users-ZhuanZ-StudyMate--', importedId, 'session.v4.jsonl.zstd'), 'utf8'))
+  await assert.rejects(readFile(join(home, 'sessions', '--D-project-one--', importedId, 'session.v4.jsonl.zstd'), 'utf8'))
   await assert.rejects(readFile(join(home, 'storages', 'session_projcache', 'sessions', `${importedId}.json`), 'utf8'))
-  assert.equal(calls.detach, 0)
-  assert.equal(calls.archive, 1)
+  assert.equal(calls.delete, 2)
+  assert.equal(calls.archive, 0)
 })
 
 test('a live imported session is queued under its own id and finished on the next start', async () => {
   const home = await makeHome()
   process.env.DSH_HOME = home
   const importedId = 'studymate-qa-17423904-43ee-4b70-8726-8d796fd171c1'
-  const state = { archived: new Set(), members: new Set() }
-  const first = makeRegistry(state)
+  await makeSession(home, importedId)
+  const state = { archived: new Set(), members: new Set([importedId]) }
+  const first = makeRegistry(home, state, { live: new Set([importedId]) })
   const firstContext = makeContext(first.service, new Map([[importedId, { cancel() {} }]]))
 
   const response = await post(firstContext.routes, '/dsh-session-manager/delete', { sessionId: importedId })
   assert.equal(response.status, 200)
   assert.equal(response.body.deferred, true)
   assert.deepEqual(JSON.parse(await readFile(join(home, 'session-manager-delete-pending.json'), 'utf8')), [importedId])
+  assert.equal(await readFile(join(home, 'sessions', '--D-project-one--', importedId, 'session.v4.jsonl.zstd'), 'utf8'), 'log---D-project-one--')
 
-  // Next start: the sweep must keep the imported id instead of filtering it out.
-  const second = makeRegistry(state)
+  // Next start: the sweep accepts the imported id and deletes it.
+  const second = makeRegistry(home, state)
   makeContext(second.service, new Map())
   await waitFor(async () => {
     const ledger = JSON.parse(await readFile(join(home, 'session-manager-delete-pending.json'), 'utf8'))
     return ledger.length === 0
   })
+  assert.equal(second.calls.delete, 1)
+  assert.deepEqual([...state.members], [])
+  await assert.rejects(readFile(join(home, 'sessions', '--D-project-one--', importedId, 'session.v4.jsonl.zstd'), 'utf8'))
+  await assert.rejects(readFile(join(home, 'storages', 'session_projcache', 'sessions', `${importedId}.json`), 'utf8'))
 })
 
 test('delete rejects ids that are not a single path-safe segment', async () => {
   const home = await makeHome()
   process.env.DSH_HOME = home
   const state = { archived: new Set(), members: new Set() }
-  const { service } = makeRegistry(state)
+  const { calls, service } = makeRegistry(home, state)
   const { routes } = makeContext(service)
   // A real sibling directory a traversal could try to remove.
   const outside = join(home, 'sessions', '--D-project-one--', 'outside')
@@ -356,6 +384,7 @@ test('delete rejects ids that are not a single path-safe segment', async () => {
   }
   assert.equal(await readFile(join(outside, 'keep.txt'), 'utf8'), 'keep')
   assert.deepEqual([...state.archived], [])
+  assert.equal(calls.delete, 0)
   assert.equal((await readFile(join(home, 'sessions', '--D-project-one--', 'outside', 'keep.txt'), 'utf8')), 'keep')
 })
 
@@ -364,7 +393,7 @@ test('a live session is queued, and the next startup finishes its physical delet
   process.env.DSH_HOME = home
   await makeSession(home, SESSION_A)
   const state = { archived: new Set(), members: new Set([SESSION_A, SESSION_OTHER]) }
-  const first = makeRegistry(state)
+  const first = makeRegistry(home, state, { live: new Set([SESSION_A]) })
   const liveAgents = new Map([[SESSION_A, { cancel() {} }]])
   const firstContext = makeContext(first.service, liveAgents)
   let cancelledWith = null
@@ -383,7 +412,7 @@ test('a live session is queued, and the next startup finishes its physical delet
 
   // Same durable workspace state, fresh Host with no live AgentHandle: this is
   // the next dsh process. Its apply() starts the pending-delete sweep.
-  const second = makeRegistry(state)
+  const second = makeRegistry(home, state)
   makeContext(second.service, new Map())
   await waitFor(async () => {
     const ledger = JSON.parse(await readFile(join(home, 'session-manager-delete-pending.json'), 'utf8'))
@@ -394,6 +423,7 @@ test('a live session is queued, and the next startup finishes its physical delet
   await assert.rejects(readFile(join(home, 'sessions', '--D-project-one--', SESSION_A, 'session.v4.jsonl.zstd'), 'utf8'))
   await assert.rejects(readFile(join(home, 'sessions', '--D-project-two--', SESSION_A, 'session.v4.jsonl.zstd'), 'utf8'))
   await assert.rejects(readFile(join(home, 'storages', 'session_projcache', 'sessions', `${SESSION_A}.json`), 'utf8'))
+  assert.equal(second.calls.delete, 1)
 })
 
 test('legacy scratch cleanup removes only ledgered temp sessions and the old scratch routes are gone', async () => {
@@ -401,7 +431,7 @@ test('legacy scratch cleanup removes only ledgered temp sessions and the old scr
   process.env.DSH_HOME = home
   await makeSession(home, SESSION_B, { cache: true })
   const state = { archived: new Set(), members: new Set([SESSION_B]) }
-  const { service } = makeRegistry(state)
+  const { service } = makeRegistry(home, state)
   const scratchId = 'session-44444444-4444-4444-8444-444444444444'
   await makeSession(home, scratchId, { cache: true })
   await writeFile(join(home, 'session-manager-scratch.json'), JSON.stringify([scratchId]), 'utf8')
@@ -419,6 +449,25 @@ test('legacy scratch cleanup removes only ledgered temp sessions and the old scr
   assert.equal(routes.has('/dsh-session-manager/scratch-close'), false)
   assert.equal(routes.has('/dsh-session-manager/scratch-ask'), false)
   assert.equal(routes.has('/dsh-session-manager/scratch-cancel'), false)
+})
+
+test('startup sweeps old plugin trash but keeps directories marked for manual recovery', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  const trash = join(home, 'session-manager-trash')
+  const garbage = join(trash, 'delete-old-garbage')
+  const recovery = join(trash, 'delete-old-recovery')
+  await mkdir(garbage, { recursive: true })
+  await mkdir(recovery, { recursive: true })
+  await writeFile(join(garbage, 'leftover.txt'), 'derived garbage', 'utf8')
+  await writeFile(join(recovery, 'RECOVERY.txt'), 'manual recovery copy', 'utf8')
+  await writeFile(join(recovery, 'log.txt'), 'only copy', 'utf8')
+  const state = { archived: new Set(), members: new Set() }
+  makeContext(makeRegistry(home, state).service)
+
+  await waitFor(async () => !(await fileExists(garbage)))
+  assert.equal(await readFile(join(recovery, 'log.txt'), 'utf8'), 'only copy')
+  assert.match(await readFile(join(recovery, 'RECOVERY.txt'), 'utf8'), /manual recovery copy/u)
 })
 
 test('side-ask streams live transcript context, drops injected context, skips duplicate quote context, and passes no tools', async () => {
@@ -452,7 +501,7 @@ test('side-ask streams live transcript context, drops injected context, skips du
   }
   const defaultModel = { currentSelection: () => ({ provider: 'fake', model: 'test', reasoningEffort: 'low' }) }
   const state = { archived: new Set(), members: new Set() }
-  const { routes } = makeContext(makeRegistry(state).service, new Map(), { sessions, llm, defaultModel })
+  const { routes } = makeContext(makeRegistry(home, state).service, new Map(), { sessions, llm, defaultModel })
   const response = await post(routes, '/dsh-session-manager/side-ask', {
     sessionId: SESSION_A,
     quote: '被选择的那句话',
@@ -467,6 +516,8 @@ test('side-ask streams live transcript context, drops injected context, skips du
   assert.equal(frames.filter((frame) => frame.t === 'x').map((frame) => frame.d).join(''), '回答完毕')
   assert.deepEqual(captured.messages.map((message) => message.role), ['user', 'assistant', 'user'])
   assert.equal(captured.messages[1].source.kind, 'model')
+  assert.equal(typeof captured.messages[1].id, 'string')
+  assert.ok(captured.messages[1].id.length > 0)
   assert.equal(captured.provider, 'fake')
   assert.equal(captured.model, 'test')
   assert.equal(captured.reasoningEffort, 'low')
@@ -540,7 +591,7 @@ test('request-body failures answer 400 for bad JSON and 413 for an oversized bod
   const home = await makeHome()
   process.env.DSH_HOME = home
   const state = { archived: new Set(), members: new Set() }
-  const { routes } = makeContext(makeRegistry(state).service)
+  const { routes } = makeContext(makeRegistry(home, state).service)
 
   const badJson = await post(routes, '/dsh-session-manager/delete', '{not json')
   assert.equal(badJson.status, 400)
@@ -567,7 +618,7 @@ test('file route streams bytes and tears the response down when a mid-stream rea
       })()
     },
   }
-  const { routes } = makeContext(makeRegistry(state).service, new Map(), { attachments })
+  const { routes } = makeContext(makeRegistry(home, state).service, new Map(), { attachments })
   const route = routes.get('/dsh-session-manager/file')
   assert.ok(route)
   const attachmentId = `sha256:${'a'.repeat(64)}`
@@ -639,7 +690,7 @@ test('side-ask keeps inherited parent context on a live forked session', async (
   }
   const defaultModel = { currentSelection: () => ({ provider: 'fake', model: 'test' }) }
   const state = { archived: new Set(), members: new Set() }
-  const { routes } = makeContext(makeRegistry(state).service, new Map(), { sessions, llm, defaultModel })
+  const { routes } = makeContext(makeRegistry(home, state).service, new Map(), { sessions, llm, defaultModel })
   const response = await post(routes, '/dsh-session-manager/side-ask', {
     sessionId: SESSION_A,
     question: '继续解释',
@@ -696,7 +747,7 @@ test('side-ask folds a cold compacted log: checkpoint + later turns, not the raw
   const defaultModel = { currentSelection: () => ({ provider: 'fake', model: 'test' }) }
   const state = { archived: new Set(), members: new Set() }
   const sessions = { get() { return undefined }, list() { return [] } }
-  const { routes } = makeContext(makeRegistry(state).service, new Map(), { sessions, llm, defaultModel, sessionPersistence })
+  const { routes } = makeContext(makeRegistry(home, state).service, new Map(), { sessions, llm, defaultModel, sessionPersistence })
   const response = await post(routes, '/dsh-session-manager/side-ask', {
     sessionId: SESSION_A,
     quote: 'OLD_RAW_QUESTION',
@@ -734,7 +785,7 @@ test('side-ask normalizes thread history: trims a leading assistant, merges same
   }
   const defaultModel = { currentSelection: () => ({ provider: 'fake', model: 'test' }) }
   const state = { archived: new Set(), members: new Set() }
-  const { routes } = makeContext(makeRegistry(state).service, new Map(), { llm, defaultModel })
+  const { routes } = makeContext(makeRegistry(home, state).service, new Map(), { llm, defaultModel })
   const long = 'L'.repeat(6000)
   const response = await post(routes, '/dsh-session-manager/side-ask', {
     sessionId: SESSION_A,
@@ -782,7 +833,7 @@ test('side-ask aborts a silent model stream at the idle timeout and reports it',
   }
   const defaultModel = { currentSelection: () => ({ provider: 'fake', model: 'test' }) }
   const state = { archived: new Set(), members: new Set() }
-  const { routes } = makeContext(makeRegistry(state).service, new Map(), { llm, defaultModel })
+  const { routes } = makeContext(makeRegistry(home, state).service, new Map(), { llm, defaultModel })
   const pending = post(routes, '/dsh-session-manager/side-ask', {
     sessionId: SESSION_A,
     question: '在吗',
@@ -826,7 +877,7 @@ test('side-ask follows the session\'s latest model selection over the global def
   }
   const defaultModel = { currentSelection: () => ({ provider: 'global', model: 'default' }) }
   const state = { archived: new Set(), members: new Set() }
-  const { routes } = makeContext(makeRegistry(state).service, new Map(), { sessions, llm, defaultModel })
+  const { routes } = makeContext(makeRegistry(home, state).service, new Map(), { sessions, llm, defaultModel })
   const response = await post(routes, '/dsh-session-manager/side-ask', {
     sessionId: SESSION_A,
     question: '哪条模型？',
@@ -842,7 +893,7 @@ test('/info stays a minimal health view without local paths or session ids', asy
   const home = await makeHome()
   process.env.DSH_HOME = home
   const state = { archived: new Set(), members: new Set() }
-  const { routes } = makeContext(makeRegistry(state).service)
+  const { routes } = makeContext(makeRegistry(home, state).service)
   const response = await post(routes, '/dsh-session-manager/info', {})
   assert.equal(response.status, 200)
   assert.equal(response.body.ok, true)
@@ -850,5 +901,6 @@ test('/info stays a minimal health view without local paths or session ids', asy
   assert.equal('sessionsRoot' in response.body, false)
   assert.equal('liveSessionIds' in response.body, false)
   assert.equal(typeof response.body.hasLlm, 'boolean')
+  assert.equal(response.body.hasDeleteApi, true)
   assert.equal(typeof response.body.archivedCount, 'number')
 })

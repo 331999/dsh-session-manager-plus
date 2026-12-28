@@ -1089,7 +1089,7 @@ window.__ModuleLoader__.load({
       // used, so a sent message reads like it did while it was being written.
       // (Hooks stay above every early return: skipping one would crash the row.)
       const segments = React.useMemo(() => splitQuotes(parts.text), [parts.text])
-      // DSH 0.3 gives each durable user row pluggable actions and a message-source
+      // DSH gives each durable user row pluggable actions and a message-source
       // seat. This renderer replaces the built-in node so it can host the inline
       // editor; keep forwarding both seats instead of silently dropping actions
       // contributed by other plugins (for example dsh-rewind).
@@ -1237,7 +1237,7 @@ window.__ModuleLoader__.load({
 
     // ------------------------------------------------------------- selected text
 
-    // DSH 0.3 owns the selection pill and its primary quote action. Add only
+    // DSH owns the selection pill and its primary quote action. Add only
     // the secondary "quoted ask" entry to that pill instead of drawing a second
     // toolbar over it. readText() is the host's validated selection API.
     function SelectionAskAction(props) {
@@ -2324,7 +2324,17 @@ window.__ModuleLoader__.load({
     // ------------------------------------------------------------------- plugin
 
     return {
-      inject: ['slots', 'locale', 'sessions', 'workspaces', 'uiWorkspace', 'sidebarRight', 'sidebarRightTabs'],
+      inject: [
+        'slots',
+        'locale',
+        'sessions',
+        'workspaces',
+        'uiWorkspace',
+        'sidebarRight',
+        'sidebarRightTabs',
+        'inputTriggers',
+        'fileUpload',
+      ],
       apply(context) {
         ctx = context
         t = context.locale.bind(NS)
@@ -2352,7 +2362,12 @@ window.__ModuleLoader__.load({
             order: 900,
             showGroupTitle: false,
             candidates: async () => [],
-            codec: { serialize: async (ref) => quoteTextOf(ref) },
+            codec: {
+              // DSH 0.4 requires both projections on a reference codec. The
+              // stored payload is both the clipboard form and the model block.
+              clipboardText: (ref) => quoteTextOf(ref),
+              serialize: async (ref) => quoteTextOf(ref),
+            },
           })
         }, 'session-manager-plus: quote codec')
 

@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-manager-plus",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": false,
   "type": "module",
   "description": "会话管理增强：划选引用、临时追问面板、编辑历史提问（覆盖/分支）、快捷删除会话",
@@ -9,7 +9,7 @@
     "test": "node --test test/*.test.mjs"
   },
   "engines": {
-    "dsh": "^0.3.0-rc.2"
+    "dsh": "^0.4.0-rc.1"
   },
   "repository": {
     "type": "git",
@@ -57,7 +57,9 @@
         "@deepseek-ai/dsh-client-ui-workspace",
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-api-session-controller",
-        "@deepseek-ai/dsh-api-workspace-controller"
+        "@deepseek-ai/dsh-api-workspace-controller",
+        "@deepseek-ai/dsh-client-input-trigger",
+        "@deepseek-ai/dsh-client-file-upload"
       ]
     }
   }

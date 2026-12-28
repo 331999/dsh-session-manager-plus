@@ -10,7 +10,7 @@ const CLIENT_SOURCE = readFileSync(new URL('../client.js', import.meta.url), 'ut
  * `apply(context)`. Components are never rendered here; this harness exists to
  * assert slot registration contracts that only run at plugin boot.
  */
-function loadPlugin() {
+function loadPlugin({ store = new Map() } = {}) {
   let definition
   const React = {
     createElement: (...args) => ({ __element: args }),
@@ -32,7 +32,10 @@ function loadPlugin() {
     URLSearchParams,
     TextDecoder,
     AbortController,
-    localStorage: { getItem: () => null, setItem: () => {} },
+    localStorage: {
+      getItem: (key) => (store.has(key) ? store.get(key) : null),
+      setItem: (key, value) => { store.set(key, String(value)) },
+    },
     navigator: {},
     document: {
       createElement: () => ({ dataset: {}, textContent: '', remove() {} }),
@@ -95,7 +98,7 @@ function makeSlots() {
   }
 }
 
-function applyPlugin(slots) {
+function applyPlugin(slots, { triggers, store } = {}) {
   const disposers = []
   const context = {
     locale: { register: () => () => {}, bind: () => (key) => key },
@@ -104,11 +107,14 @@ function applyPlugin(slots) {
       if (typeof dispose === 'function') disposers.push(dispose)
       return () => {}
     },
-    get: () => undefined,
+    get(name) {
+      if (name === 'inputTriggers') return triggers
+      return undefined
+    },
     slots,
     sidebarRightTabs: { register: () => () => {} },
   }
-  loadPlugin().apply(context)
+  loadPlugin({ store }).apply(context)
   return { disposers }
 }
 
@@ -167,4 +173,29 @@ test('a shipped user entry that appears later is still taken over (load-order in
   const disposeSecond = slots.register({ name: 'conversation.chat.node', key: 'user', priority: 0 }, second)
   assert.notEqual(slots.entries('conversation.chat.node')[0].component, second)
   disposeSecond()
+})
+
+test('the quote codec implements DSH 0.4 clipboardText and serialize projections', async () => {
+  let source
+  const triggers = {
+    registerSource(registered) {
+      source = registered
+      return () => {}
+    },
+  }
+  const quoted = '<chat_selection agent_id="session-a" turn="1">\nquoted text\n</chat_selection>'
+  const store = new Map([['dsh.session-manager.quotes.v1', JSON.stringify({ 'quote-1': quoted })]])
+  applyPlugin(makeSlots(), { triggers, store })
+
+  assert.ok(source, 'the plugin registers its quote reference source')
+  assert.equal(typeof source.codec.clipboardText, 'function')
+  assert.equal(typeof source.codec.serialize, 'function')
+  assert.equal(source.codec.clipboardText('quote-1'), quoted)
+  assert.equal(await source.codec.serialize('quote-1', new AbortController().signal), quoted)
+})
+
+test('the client declares the input trigger and file upload services it reads', () => {
+  const plugin = loadPlugin()
+  assert.ok(plugin.inject.includes('inputTriggers'))
+  assert.ok(plugin.inject.includes('fileUpload'))
 })
