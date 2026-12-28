@@ -39,6 +39,12 @@ const SIDE_ASK_SYSTEM = [
 /** Abort a side-ask model call that has produced no chunk for this long. */
 const SIDE_ASK_IDLE_TIMEOUT_MS = 120_000
 
+/** Coalesce adjacent side-ask deltas into one frame per short window. */
+const SIDE_ASK_BATCH_MS = 24
+
+/** Flush early when buffered deltas grow this large, so backpressure still applies. */
+const SIDE_ASK_BUFFER_LIMIT = 64_000
+
 /** Session ids are brand strings; reject anything that could escape the storage root. */
 function validSessionId(value) {
   return typeof value === 'string' && SESSION_ID.test(value)
@@ -917,7 +923,7 @@ export function apply(ctx) {
               'x-accel-buffering': 'no',
             })
 
-            const emit = async (type, data) => {
+            const writeFrame = async (type, data) => {
               if (res.destroyed || res.writableEnded) return
               const wrote = res.write(`${JSON.stringify({ t: type, d: data })}\n`)
               // Honour backpressure: wait for the socket to drain before producing
@@ -933,6 +939,60 @@ export function apply(ctx) {
                   res.once('close', done)
                 })
               }
+            }
+
+            // Chunks arrive many times a second. Coalesce adjacent deltas in a
+            // short window so the browser parses/render fewer frames; the first
+            // delta is still written immediately, so time-to-first-token stays
+            // unchanged. The pending buffer is bounded, so socket backpressure
+            // still reaches the model stream on slow clients.
+            const pendingFrames = []
+            let pendingFrameChars = 0
+            let flushTimer = null
+            let flushChain = Promise.resolve()
+            let firstFrameQueued = false
+            const flushFrames = () => {
+              if (flushTimer !== null) {
+                clearTimeout(flushTimer)
+                flushTimer = null
+              }
+              const run = flushChain.then(async () => {
+                while (pendingFrames.length > 0) {
+                  const batch = pendingFrames.splice(0, pendingFrames.length)
+                  pendingFrameChars = 0
+                  for (const frame of batch) {
+                    if (res.destroyed || res.writableEnded) return
+                    await writeFrame(frame.t, frame.d)
+                  }
+                }
+              })
+              flushChain = run.catch(() => {})
+              return run
+            }
+            const queueFrame = (type, data) => {
+              const last = pendingFrames[pendingFrames.length - 1]
+              if (last && last.t === type && (type === 'x' || type === 'r')) last.d += data
+              else pendingFrames.push({ t: type, d: data })
+              pendingFrameChars += typeof data === 'string' ? data.length : 0
+              if (!firstFrameQueued) {
+                firstFrameQueued = true
+                void flushFrames().catch(() => {})
+                return
+              }
+              if (flushTimer === null && pendingFrames.length > 0) {
+                flushTimer = setTimeout(() => {
+                  flushTimer = null
+                  void flushFrames().catch(() => {})
+                }, SIDE_ASK_BATCH_MS)
+              }
+            }
+            const queueDelta = async (type, text) => {
+              queueFrame(type, text)
+              if (pendingFrameChars > SIDE_ASK_BUFFER_LIMIT) await flushFrames().catch(() => {})
+            }
+            const queueTerminal = async (type, text) => {
+              queueFrame(type, text)
+              await flushFrames().catch(() => {})
             }
             const timeoutText = `模型超过 ${Math.round(SIDE_ASK_IDLE_TIMEOUT_MS / 1000)} 秒没有响应，已中止本次追问。`
             let idleTimer = null
@@ -962,34 +1022,36 @@ export function apply(ctx) {
               for await (const chunk of stream) {
                 armIdle()
                 if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
-                  await emit('x', chunk.text)
+                  await queueDelta('x', chunk.text)
                 } else if (chunk?.type === 'reasoning-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
-                  await emit('r', chunk.text)
+                  await queueDelta('r', chunk.text)
                 } else if (chunk?.type === 'finish') {
                   const reason = chunk.reason
                   if (reason?.kind === 'error') {
-                    await emit('e', `模型返回错误：${reason.failure?.message ?? 'unknown'}`)
+                    await queueTerminal('e', `模型返回错误：${reason.failure?.message ?? 'unknown'}`)
                     break
                   }
                   if (reason?.kind === 'max-tokens') {
-                    await emit('e', '回答达到输出上限，内容被截断；可以发送「继续」接着问。')
+                    await queueTerminal('e', '回答达到输出上限，内容被截断；可以发送「继续」接着问。')
                     break
                   }
                   if (reason?.kind === 'aborted' && !controller.signal.aborted) {
-                    await emit('e', `模型请求被中止：${reason.failure?.message ?? 'unknown'}`)
+                    await queueTerminal('e', `模型请求被中止：${reason.failure?.message ?? 'unknown'}`)
                     break
                   }
                 }
               }
-              if (timedOut) await emit('e', timeoutText)
+              if (timedOut) await queueTerminal('e', timeoutText)
+              else await flushFrames().catch(() => {})
             } catch (error) {
               if (timedOut) {
-                await emit('e', timeoutText)
+                await queueTerminal('e', timeoutText)
               } else if (!controller.signal.aborted) {
-                await emit('e', `追问失败：${String(error?.message ?? error)}`)
+                await queueTerminal('e', `追问失败：${String(error?.message ?? error)}`)
               }
             } finally {
               disarmIdle()
+              await flushFrames().catch(() => {})
               if (!res.writableEnded) res.end()
             }
           })().catch((error) => {

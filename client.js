@@ -21,6 +21,9 @@ window.__ModuleLoader__.load({
     const TAB_ID = 'session-manager-plus.side-ask'
     const TAB_KIND = 'session-manager-side-ask'
     const API = '/dsh-session-manager'
+    // Streaming text is flushed on a short cadence instead of once per token
+    // or animation frame, keeping Markdown parsing and React commits bounded.
+    const STREAM_FLUSH_MS = 50
 
     let t = (key) => key
     let ctx = null
@@ -1060,13 +1063,16 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function UserNodeView(props) {
+    const UserNodeView = React.memo(function UserNodeView(props) {
       const { node, renderFactorySlot, loadImage, sessionId, renderSlot, renderSlotChain } = props
       const data = node.data || {}
       const rowRef = React.useRef(null)
       const rowKey = String(node.key ?? data.seq ?? node.anchorSeq ?? '')
       // One editor at a time: opening another message's editor restores this one.
-      const editing = React.useSyncExternalStore(editors.subscribe, editors.get, editors.get).key === rowKey
+      // Subscribe to the boolean for this row, not the whole editor store, so
+      // opening or closing one editor does not re-render every user message row.
+      const isEditing = React.useCallback(() => editors.get().key === rowKey, [rowKey])
+      const editing = React.useSyncExternalStore(editors.subscribe, isEditing, isEditing)
       const parts = React.useMemo(() => contentParts(data.content), [data.content])
       const prepared = React.useMemo(
         () => ({
@@ -1233,7 +1239,7 @@ window.__ModuleLoader__.load({
           h('span', { className: 'sm-time' }, clockText(data.time)),
         ),
       )
-    }
+    })
 
     // ------------------------------------------------------------- selected text
 
@@ -1484,12 +1490,12 @@ window.__ModuleLoader__.load({
         const controller = new AbortController()
         abortRef.current = controller
 
-        // Chunks arrive many times a second. Buffer them and flush at most once
-        // per frame: a long answer then re-parses its Markdown and re-renders
-        // its row once per animation frame instead of once per token.
-        const pending = { text: '', reasoning: '', frame: null }
+        // Chunks arrive many times a second. Buffer them and flush on a short
+        // cadence: a long answer then re-parses its Markdown and re-renders its
+        // row at most ~20 times per second instead of once per token/frame.
+        const pending = { text: '', reasoning: '', timer: null, started: false }
         const flush = () => {
-          pending.frame = null
+          pending.timer = null
           if (pending.text === '' && pending.reasoning === '') return
           const text = pending.text
           const reasoning = pending.reasoning
@@ -1509,15 +1515,21 @@ window.__ModuleLoader__.load({
           })
         }
         const cancelFlush = () => {
-          if (pending.frame === null) return
-          if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(pending.frame)
-          else clearTimeout(pending.frame)
-          pending.frame = null
+          if (pending.timer === null) return
+          clearTimeout(pending.timer)
+          pending.timer = null
         }
         const schedule = () => {
-          if (pending.frame !== null) return
-          if (typeof requestAnimationFrame === 'function') pending.frame = requestAnimationFrame(flush)
-          else pending.frame = setTimeout(flush, 50)
+          if (pending.timer !== null) return
+          // Show the first delta as soon as it arrives; later deltas share the
+          // bounded cadence so streaming still feels live without parsing
+          // Markdown on every animation frame.
+          if (!pending.started) {
+            pending.started = true
+            flush()
+            return
+          }
+          pending.timer = setTimeout(flush, STREAM_FLUSH_MS)
         }
         const onDelta = (delta) => {
           pending.text += delta

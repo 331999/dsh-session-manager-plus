@@ -1,7 +1,7 @@
 # dsh-session-manager-plus 开发文档
 
 > 面向刚接手这个插件的开发者。先读本文件，再配合 [README.md](README.md) 使用。
-> 当前基线：**1.2.0 / DSH 0.4.0-rc.1（Web profile）**，`engines.dsh = ^0.4.0-rc.1`。
+> 当前基线：**1.2.1 / DSH 0.4.0-rc.1（Web profile）**，`engines.dsh = ^0.4.0-rc.1`。
 
 ## 1. 这个插件解决什么问题
 
@@ -176,6 +176,7 @@ POST /delete
 - 追问历史在发给模型前会去掉开头的 assistant 段、合并连续同角色、裁剪超长内容，保证交替的 user/assistant 序列。
 - 响应关闭（`res.close` 且 `writableEnded` 为 false）会 abort 模型请求；`req.close` 不用于此判断，因为请求体消费完后它就会关闭。
 - 流式响应遵守 socket backpressure：`res.write()` 返回 false 时等待 `drain`/`close`。
+- 流式增量会按约 24ms 窗口合并为更少的 NDJSON 帧：首个增量立即写出，保持首 token 延迟不变；相邻同类型（`x` 或 `r`）增量合并，不同阶段保持原有顺序；待发送缓冲超过 64,000 字符时提前 flush，使 socket backpressure 仍能传回模型流；结束/错误帧前会先 flush 尚未发送的内容。
 - 该接口**不向模型传 tools**，也不创建 Agent 或 Session。
 
 ### 5.4 `DSH_HOME` 下的插件相关文件
@@ -257,6 +258,12 @@ UserNodeView 点击「编辑」
 - `SideAskBody` 只维护 React 状态和 `panelMemory`；`thread` / 草稿不会写入 `localStorage` 或 Session 日志。
 - 请求直接走 `fetch('/dsh-session-manager/side-ask')`；Host 端只读主对话事件并调用 `ctx.llm.stream()`。
 - 关闭标签页/刷新页面会丢失线程；切换 Session 只是把它暂存到当前标签页的 JS 内存里。
+
+**流式渲染节奏**
+
+- `SideAskBody` 的第一个增量立即写入线程；之后按 `STREAM_FLUSH_MS = 50ms` 的窗口合并，约 20fps 重新解析 Markdown 并提交 React 状态，而不是每个 token / 每帧都重算。
+- 流结束时（`settle()`）会取消防抖并立即 flush 剩余内容；错误/停止时同样不会丢掉已收到的文字。
+- `UserNodeView` 使用 `React.memo`，并且每个用户消息行只订阅「自己是否正在编辑」的布尔值（`editors.get().key === rowKey`），打开/关闭某个编辑器只重渲染受影响的行。
 
 **彻底删除**
 

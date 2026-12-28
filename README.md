@@ -4,9 +4,11 @@
 
 DeepSeek Harness（DSH）Web 界面的插件。装上之后，会话里多出四个能力：**就地改历史提问**、**划选即引用 / 引用追问**、**用完即删的旁路追问面板**、**彻底删除会话**。
 
-本仓库是 **1.2.0 独立维护版（fork）**：[`331999/dsh-session-manager-plus`](https://github.com/331999/dsh-session-manager-plus)。它基于上游 [`335555/dsh-session-manager-plus`](https://github.com/335555/dsh-session-manager-plus) 的 `fb79663` 提交，适配并验证于 **DSH 0.4.0-rc.1 / Web profile**。独立版与上游分开维护，不承诺跟随上游发布。
+本仓库是 **1.2.1 独立维护版（fork）**：[`331999/dsh-session-manager-plus`](https://github.com/331999/dsh-session-manager-plus)。它基于上游 [`335555/dsh-session-manager-plus`](https://github.com/335555/dsh-session-manager-plus) 的 `fb79663` 提交，适配并验证于 **DSH 0.4.0-rc.1 / Web profile**。独立版与上游分开维护，不承诺跟随上游发布。
 
-> **1.2.0 更新**：升级到 DSH `^0.4.0-rc.1`。彻底删除改用 DSH 官方的 `workspaceRegistry.deleteSession`，投影缓存仍由本插件清理；同时补齐输入引用编解码器、消息历史格式和插槽依赖适配。
+> **1.2.1 更新**：优化长会话下的用户消息重渲染，并将临时追问的流式增量合并发送、降低 Markdown 重解析频率。
+>
+> **1.2.0**：升级到 DSH `^0.4.0-rc.1`。彻底删除改用 DSH 官方的 `workspaceRegistry.deleteSession`，投影缓存仍由本插件清理；同时补齐输入引用编解码器、消息历史格式和插槽依赖适配。
 
 ---
 
@@ -173,7 +175,7 @@ A DeepSeek Harness (Web GUI) plugin that makes a session editable and disposable
 - **Temp-ask panel** — a diskless side conversation that carries the main conversation's *compacted* context (summary + post-compaction turns), re-reads the latest live transcript, streams Markdown, and keeps its QA thread only in the tab's JavaScript memory. It creates no DSH Session, loads no tools, and vanishes when the tab closes or the page refreshes.
 - **Permanent delete** — calls DSH's official `workspaceRegistry.deleteSession` for the session and its descendants (stored history, write locks, workspace references, archive and pin records), then removes their regenerable projection caches. A session whose Agent handle is still held by the current process is archived immediately and queued for automatic physical cleanup on the next `dsh` start.
 
-Version 1.2.0 is an independently maintained fork at [331999/dsh-session-manager-plus](https://github.com/331999/dsh-session-manager-plus), forked from [335555/dsh-session-manager-plus](https://github.com/335555/dsh-session-manager-plus) at `fb79663`. It is adapted and verified for DSH 0.4.0-rc.1 (Web profile); its `engines.dsh` range is `^0.4.0-rc.1`. MIT licensed.
+Version 1.2.1 is an independently maintained fork at [331999/dsh-session-manager-plus](https://github.com/331999/dsh-session-manager-plus), forked from [335555/dsh-session-manager-plus](https://github.com/335555/dsh-session-manager-plus) at `fb79663`. It is adapted and verified for DSH 0.4.0-rc.1 (Web profile); its `engines.dsh` range is `^0.4.0-rc.1`. Version 1.2.1 reduces user-message re-renders in long conversations and coalesces temp-ask stream updates. MIT licensed.
 
 ---
 

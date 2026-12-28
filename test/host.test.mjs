@@ -511,7 +511,8 @@ test('side-ask streams live transcript context, drops injected context, skips du
   })
   assert.equal(response.status, 200)
   const frames = response.text.trim().split('\n').map((line) => JSON.parse(line))
-  assert.deepEqual(frames.map((frame) => frame.t), ['r', 'x', 'x'])
+  // Adjacent text deltas coalesce into one frame; reasoning and text keep order.
+  assert.deepEqual(frames.map((frame) => frame.t), ['r', 'x'])
   assert.equal(frames[0].d, 'unused')
   assert.equal(frames.filter((frame) => frame.t === 'x').map((frame) => frame.d).join(''), '回答完毕')
   assert.deepEqual(captured.messages.map((message) => message.role), ['user', 'assistant', 'user'])

@@ -22,7 +22,10 @@ function loadPlugin({ store = new Map() } = {}) {
     useRef: (current) => ({ current }),
     useCallback: (fn) => fn,
     useSyncExternalStore: (_subscribe, get) => get(),
-    memo: (component) => component,
+    memo: (component) => {
+      component.__memoized = true
+      return component
+    },
   }
   const sandbox = {
     console,
@@ -150,6 +153,7 @@ test('the plugin does not re-declare the shipped user node seats; it takes over 
   assert.equal(userEntry.options.priority, 0)
   assert.notEqual(userEntry.component, nativeComponent)
   assert.equal(typeof userEntry.component, 'function')
+  assert.equal(userEntry.component.__memoized, true, 'the takeover renderer stays memoized')
 
   // Disposing the plugin restores the shipped renderer.
   for (const dispose of disposers.reverse()) dispose()
