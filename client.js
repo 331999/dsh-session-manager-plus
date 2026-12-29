@@ -24,6 +24,9 @@ window.__ModuleLoader__.load({
     // Streaming text is flushed on a short cadence instead of once per token
     // or animation frame, keeping Markdown parsing and React commits bounded.
     const STREAM_FLUSH_MS = 50
+    // Keep the panel's quote budget in step with the Host's /side-ask limit.
+    const QUOTE_TEXT_LIMIT = 20_000
+    let sideAskRequestSeq = 0
 
     let t = (key) => key
     let ctx = null
@@ -34,6 +37,7 @@ window.__ModuleLoader__.load({
       'edit.cancel': '取消',
       'edit.empty': '内容不能为空。',
       'edit.imageFailed': '有 {count} 个附件读不出来，这次先不提交，免得丢附件。',
+      'edit.uploadFailed': '有 {count} 个附件没能上传到新会话，这次先不提交，免得丢附件。',
       'edit.shortcut': 'Ctrl/⌘ + Enter 发送 · Esc 取消',
       'edit.quoteHint': '删掉对应的【引用 N】占位符即可去掉该引用',
       'version.title': '选择版本处理方式',
@@ -68,6 +72,8 @@ window.__ModuleLoader__.load({
       'ask.clear': '清空',
       'ask.clearConfirm': '再点一次清空',
       'ask.clearQuote': '去掉这段引用',
+      'ask.copy': '复制回答',
+      'ask.noText': '没有返回回答正文。',
       'ask.thinking': '正在思考…',
       'ask.thinkingLabel': '思考',
       'ask.base': '基于「{title}」',
@@ -120,6 +126,7 @@ window.__ModuleLoader__.load({
       'edit.cancel': 'Cancel',
       'edit.empty': 'The message cannot be empty.',
       'edit.imageFailed': '{count} attachment(s) could not be read, so nothing was submitted — nothing was lost.',
+      'edit.uploadFailed': '{count} attachment(s) could not be uploaded to the new conversation, so nothing was submitted — nothing was lost.',
       'edit.shortcut': 'Ctrl/⌘ + Enter to send · Esc to cancel',
       'edit.quoteHint': 'Delete a 【引用 N】 placeholder to drop that quote from the message',
       'version.title': 'Choose how to keep this version',
@@ -154,6 +161,8 @@ window.__ModuleLoader__.load({
       'ask.clear': 'Clear',
       'ask.clearConfirm': 'Click again to clear',
       'ask.clearQuote': 'Remove this quote',
+      'ask.copy': 'Copy answer',
+      'ask.noText': 'The model returned no answer text.',
       'ask.thinking': 'Thinking…',
       'ask.thinkingLabel': 'Thinking',
       'ask.base': 'Based on “{title}”',
@@ -393,12 +402,13 @@ window.__ModuleLoader__.load({
     /**
      * Quoted selections become real composer chips: the editor shows a short
      * label, and the send path expands the chip back into a blockquote through
-     * this source's codec. The map is persisted because a chip survives a page
-     * reload while this module's memory does not.
+     * this source's codec. Each new quote gets its own key, so inserting more
+     * quotes can never evict a chip that an old or currently unmounted draft
+     * still points at. The v1 map is read-only compatibility for existing drafts.
      */
     const QUOTE_SOURCE = 'session-quote'
     const QUOTE_STORE_KEY = 'dsh.session-manager.quotes.v1'
-    const QUOTE_LIMIT = 80
+    const QUOTE_ENTRY_PREFIX = 'dsh.session-manager.quote.v1:'
 
     function readQuoteMap() {
       try {
@@ -410,52 +420,107 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function writeQuoteMap(map) {
+    function putQuote(id, text) {
+      const key = `${QUOTE_ENTRY_PREFIX}${id}`
       try {
-        localStorage.setItem(QUOTE_STORE_KEY, JSON.stringify(map))
+        localStorage.setItem(key, text)
+        return true
       } catch {
-        // storage full or disabled: the chip still carries its clipboard text
+        // Storage may be full of quotes whose chips are already gone. Reclaim
+        // only entries that no mounted or persisted draft still mentions, then
+        // retry once before falling back to plain quoted text.
+        gcUnusedQuotes(id)
+        try {
+          localStorage.setItem(key, text)
+          return true
+        } catch {
+          // Storage disabled, or live drafts themselves fill the quota.
+          return false
+        }
       }
     }
 
-    function putQuote(id, text) {
-      const map = readQuoteMap()
-      map[id] = text
-      const ids = Object.keys(map)
-      if (ids.length > QUOTE_LIMIT) {
-        // Prefer evicting quotes the active composer draft no longer carries: a
-        // chip that is still in the draft must keep resolving at send time.
-        let activeDraft = ''
+    /**
+     * Remove v2 quote entries no draft refers to. Mounted draft refs come from
+     * the composer bridges; persisted drafts are protected by scanning every
+     * non-plugin localStorage value for the opaque ref token, without depending
+     * on DSH's private draft schema. Legacy v1 entries are never touched.
+     */
+    function gcUnusedQuotes(keepId) {
+      const candidates = new Set()
+      let storage
+      try {
+        storage = localStorage
+        for (let index = 0; index < storage.length; index += 1) {
+          const key = storage.key(index)
+          if (typeof key === 'string' && key.startsWith(QUOTE_ENTRY_PREFIX)) {
+            candidates.add(key.slice(QUOTE_ENTRY_PREFIX.length))
+          }
+        }
+      } catch {
+        return 0
+      }
+      if (keepId !== undefined) candidates.delete(keepId)
+      if (candidates.size === 0) return 0
+      for (const api of composers.bySession.values()) {
         try {
-          const active = composers.active
-          activeDraft = (active && composers.bySession.get(active)?.getDraft?.()) || ''
+          for (const ref of api.getQuoteRefs?.() ?? []) {
+            if (typeof ref === 'string') candidates.delete(ref)
+          }
         } catch {
-          activeDraft = ''
-        }
-        let excess = ids.length - QUOTE_LIMIT
-        for (const key of ids) {
-          if (excess <= 0) break
-          if (key !== id && !activeDraft.includes(map[key])) {
-            delete map[key]
-            excess -= 1
-          }
-        }
-        for (const key of ids) {
-          if (excess <= 0) break
-          if (key !== id && key in map) {
-            delete map[key]
-            excess -= 1
-          }
+          // A composer being torn down cannot protect or expose its draft.
         }
       }
-      writeQuoteMap(map)
+      if (candidates.size === 0) return 0
+      try {
+        for (let index = 0; index < storage.length && candidates.size > 0; index += 1) {
+          const key = storage.key(index)
+          if (typeof key !== 'string' || key.startsWith(QUOTE_ENTRY_PREFIX) || key === QUOTE_STORE_KEY) continue
+          const value = storage.getItem(key)
+          if (typeof value !== 'string' || value === '') continue
+          for (const ref of [...candidates]) {
+            if (value.includes(ref)) candidates.delete(ref)
+          }
+        }
+      } catch {
+        return 0
+      }
+      let removed = 0
+      for (const ref of candidates) {
+        try {
+          storage.removeItem(`${QUOTE_ENTRY_PREFIX}${ref}`)
+          removed += 1
+        } catch {
+          // Leave an entry we cannot remove; a later GC attempt can retry it.
+        }
+      }
+      return removed
+    }
+
+    function dropQuote(id) {
+      try {
+        localStorage.removeItem?.(`${QUOTE_ENTRY_PREFIX}${id}`)
+      } catch {
+        // best-effort cleanup of an entry whose chip was never inserted
+      }
+    }
+
+    function readQuoteText(ref) {
+      try {
+        const direct = localStorage.getItem(`${QUOTE_ENTRY_PREFIX}${ref}`)
+        if (typeof direct === 'string') return direct
+      } catch {
+        // fall through to the legacy map, which may still hold an old chip
+      }
+      const legacy = readQuoteMap()[ref]
+      return typeof legacy === 'string' ? legacy : undefined
     }
 
     /** Codec: chip ref → the blockquote the model receives. */
     function quoteTextOf(ref) {
-      const value = readQuoteMap()[ref]
+      const value = readQuoteText(ref)
       if (typeof value === 'string') return value
-      // Missing (evicted, or storage cleared): fail the send rather than
+      // Missing (storage cleared): fail the send rather than
       // silently sending a placeholder sentence in place of the quote.
       throw new Error(formatTemplate(t('error.quoteExpired'), { ref }))
     }
@@ -523,8 +588,8 @@ window.__ModuleLoader__.load({
         openDialog({ kind: 'notice', text: t('ask.noSession') })
         return
       }
-      const quote = typeof options?.quote === 'string' ? options.quote.slice(0, 8000) : ''
-      sideAsk.set({ request: { sessionId, quote, sourceLabel: options?.source?.label ?? '', nonce: Date.now() } })
+      const quote = typeof options?.quote === 'string' ? options.quote.slice(0, QUOTE_TEXT_LIMIT) : ''
+      sideAsk.set({ request: { sessionId, quote, sourceLabel: options?.source?.label ?? '', nonce: (sideAskRequestSeq += 1) } })
       try {
         // The right column is per Session, so opening into `sessionId`'s own surface
         // means each conversation keeps its own temp-ask tab and thread.
@@ -790,6 +855,7 @@ window.__ModuleLoader__.load({
       }
       const paths = {
         copy: ['M5.5 3.5h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-6a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1z', 'M3.5 10.5v1a1 1 0 0 0 1 1h6'],
+        check: ['M3.2 8.4 6.4 11.6 12.8 4.8'],
         pencil: ['M11.2 2.3 13.7 4.8 5.6 12.9 2.6 13.4 3.1 10.4z', 'M9.9 3.6 12.4 6.1'],
         quote: ['M6.4 3.6C4.6 4.5 3.5 6.2 3.5 8.3c0 2 1.1 3.4 2.7 3.4 1.3 0 2.3-.9 2.3-2.2 0-1.2-.8-2.1-2-2.1-.3 0-.6.1-.8.2.2-1.1 1-2 2.1-2.5z', 'M12.9 3.6c-1.8.9-2.9 2.6-2.9 4.7 0 2 1.1 3.4 2.7 3.4 1.3 0 2.3-.9 2.3-2.2 0-1.2-.8-2.1-2-2.1-.3 0-.6.1-.8.2.2-1.1 1-2 2.1-2.5z'],
         trash: ['M2.8 4.4h10.4', 'M6.4 4.4V3.1h3.2v1.3', 'M4.4 4.4l.6 8.4h6l.6-8.4', 'M6.8 6.8v4M9.2 6.8v4'],
@@ -832,13 +898,13 @@ window.__ModuleLoader__.load({
     const editors = createStore({ key: null })
 
     /**
-     * Rewrite one prompt as prompt content: the edited text plus every attachment
-     * the message carried. The Host only accepts image bytes and file receipts on
-     * the wire, so a stored image is read back through the authorized loader and a
-     * stored file is streamed back through the plugin's own route and re-uploaded.
+     * Read the editable text and every attachment back from the original message,
+     * before a fork exists. Images become inline bytes; files stay as blobs until
+     * the new Session is known, because a file receipt is only valid in the
+     * Session whose upload staged it.
      */
-    async function promptPartsOf(content, text, loadImage, sessionId) {
-      const parts = []
+    async function preparePromptParts(content, text, loadImage) {
+      const items = []
       let unreadable = 0
       for (const block of Array.isArray(content) ? content : []) {
         if (!block || !block.attachment) continue
@@ -870,11 +936,14 @@ window.__ModuleLoader__.load({
               unreadable += 1
               continue
             }
-            parts.push({
-              type: 'image',
-              mediaType: attachment.mediaType,
-              data,
-              ...(typeof attachment.name === 'string' && attachment.name !== '' ? { name: attachment.name } : {}),
+            items.push({
+              kind: 'image',
+              part: {
+                type: 'image',
+                mediaType: attachment.mediaType,
+                data,
+                ...(typeof attachment.name === 'string' && attachment.name !== '' ? { name: attachment.name } : {}),
+              },
             })
           } catch {
             unreadable += 1
@@ -892,23 +961,46 @@ window.__ModuleLoader__.load({
               continue
             }
             const blob = await response.blob()
-            const uploader = ctx?.get?.('fileUpload')
-            if (!uploader || typeof uploader.upload !== 'function') {
-              unreadable += 1
-              continue
-            }
-            const result = await uploader.upload(sessionId, blob, name)
-            if (!result || result.ok !== true) {
-              unreadable += 1
-              continue
-            }
-            parts.push({ type: 'file', receiptId: result.value.receiptId })
+            items.push({ kind: 'file', name, blob })
           } catch {
             unreadable += 1
           }
         }
       }
-      if (text !== '') parts.push({ type: 'text', text })
+      return { items, text, unreadable }
+    }
+
+    /**
+     * Turn the pre-read attachment material into prompt content for the target
+     * Session. Files are uploaded only after the fork, so every receipt belongs
+     * to the child Session that will submit it.
+     */
+    async function promptPartsOf(prepared, sessionId) {
+      const parts = []
+      let unreadable = 0
+      const uploader = ctx?.get?.('fileUpload')
+      for (const item of prepared.items) {
+        if (item.kind === 'image') {
+          parts.push(item.part)
+          continue
+        }
+        if (item.kind !== 'file') continue
+        try {
+          if (!uploader || typeof uploader.upload !== 'function') {
+            unreadable += 1
+            continue
+          }
+          const result = await uploader.upload(sessionId, item.blob, item.name)
+          if (!result || result.ok !== true) {
+            unreadable += 1
+            continue
+          }
+          parts.push({ type: 'file', receiptId: result.value.receiptId })
+        } catch {
+          unreadable += 1
+        }
+      }
+      if (prepared.text !== '') parts.push({ type: 'text', text: prepared.text })
       return { parts, unreadable }
     }
 
@@ -1067,7 +1159,10 @@ window.__ModuleLoader__.load({
       const { node, renderFactorySlot, loadImage, sessionId, renderSlot, renderSlotChain } = props
       const data = node.data || {}
       const rowRef = React.useRef(null)
-      const rowKey = String(node.key ?? data.seq ?? node.anchorSeq ?? '')
+      // A fork inherits the same node keys for its shared prefix. Scope the
+      // editor to its Session too, or editing a parent row would also open the
+      // inherited row in the child conversation.
+      const rowKey = `${sessionId ?? ''}\u0000${String(node.key ?? data.seq ?? node.anchorSeq ?? '')}`
       // One editor at a time: opening another message's editor restores this one.
       // Subscribe to the boolean for this row, not the whole editor store, so
       // opening or closing one editor does not re-render every user message row.
@@ -1268,7 +1363,7 @@ window.__ModuleLoader__.load({
         }
         try { props.dismiss?.() } catch { /* already closed */ }
         try { props.clearSelection?.() } catch { /* nothing left to clear */ }
-        const trimmed = text.trim().slice(0, 8000)
+        const trimmed = text.trim().slice(0, QUOTE_TEXT_LIMIT)
         if (trimmed === '') return
         openSideAsk({ quote: trimmed, source, sessionId: props.sessionId })
         if (range) markQuoted(range, source, 'panel')
@@ -1295,14 +1390,30 @@ window.__ModuleLoader__.load({
      * delta that replaces only the last row leaves the earlier props identical.
      */
     const SideAskRow = React.memo(function SideAskRow({ row, streaming }) {
+      const [copied, setCopied] = React.useState(false)
+      React.useEffect(() => {
+        if (!copied) return undefined
+        const timer = setTimeout(() => setCopied(false), 1600)
+        return () => clearTimeout(timer)
+      }, [copied])
       if (row.role === 'user') {
         return h('div', { className: 'sm-bubbleRow sm-bubbleRowUser' }, h('div', { className: 'sm-bubble sm-bubbleUser' }, row.text))
       }
       const hasReasoning = typeof row.reasoning === 'string' && row.reasoning.trim() !== ''
       const empty = row.text === ''
+      const canCopy = !streaming && !empty
+      const copy = () => {
+        const failed = () => ui.set((state) => ({ ...state, notice: t('copy.failed') }))
+        try {
+          if (navigator.clipboard?.writeText) navigator.clipboard.writeText(row.text).then(() => setCopied(true), failed)
+          else failed()
+        } catch {
+          failed()
+        }
+      }
       return h(
         'div',
-        { className: 'sm-bubbleRow' },
+        { className: 'sm-bubbleRow sm-bubbleRowAnswer' },
         h(
           'div',
           { className: 'sm-bubble sm-bubbleAnswer' },
@@ -1314,30 +1425,101 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'sm-thinkBody' }, row.reasoning),
               )
             : null,
-          empty && hasReasoning && streaming
-            ? null
+          empty && streaming
+            ? (hasReasoning ? null : t('ask.thinking'))
             : empty
-              ? t('ask.thinking')
+              ? t('ask.noText')
               : h('div', { className: 'sm-markdown' }, renderMarkdown(row.text)),
         ),
+        canCopy
+          ? h(
+              'div',
+              { className: 'sm-answerActions' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'sm-actionBtn',
+                  title: copied ? t('copy.done') : t('ask.copy'),
+                  'aria-label': copied ? t('copy.done') : t('ask.copy'),
+                  onClick: copy,
+                },
+                icon(copied ? 'check' : 'copy', 13),
+                h('span', null, copied ? t('copy.done') : t('copy.action')),
+              ),
+            )
+          : null,
       )
     })
+
+    /**
+     * Pure form: drop an empty failed/stopped answer. Its user question is only
+     * removed when the same question is being restored into the draft; if the
+     * user has already typed a new question, keep the old one in the thread so
+     * neither prompt is lost.
+     */
+    function withoutEmptyAnswer(current, question, restoreQuestion) {
+      const next = current.slice()
+      const last = next[next.length - 1]
+      if (!last || last.role !== 'assistant' || last.text.trim() !== '') return current
+      next.pop()
+      const previous = next[next.length - 1]
+      if (restoreQuestion && previous && previous.role === 'user' && previous.text === question) next.pop()
+      return next
+    }
+
+    function rollbackEmptyAnswer(setThread, question, restoreQuestion) {
+      setThread((current) => withoutEmptyAnswer(current, question, restoreQuestion))
+    }
 
     function SideAskBody(props) {
       const state = React.useSyncExternalStore(sideAsk.subscribe, sideAsk.get, sideAsk.get)
       const request = state.request
-      const [sessionId, setSessionId] = React.useState(props.sessionId)
-      const [quote, setQuote] = React.useState(() => panelStateFor(props.sessionId).quote)
-      const [quoteSource, setQuoteSource] = React.useState(() => panelStateFor(props.sessionId).quoteSource)
-      const [thread, setThread] = React.useState(() => panelStateFor(props.sessionId).thread)
-      const [draft, setDraft] = React.useState(() => panelStateFor(props.sessionId).draft)
-      const [branchAt, setBranchAt] = React.useState(() => panelStateFor(props.sessionId).branchAt ?? 0)
+      // The tab slot is session-scoped. Deriving the owner from the live prop (instead
+      // of freezing it in state) keeps a reused panel instance from querying the old
+      // conversation after the sidebar moves to another Session.
+      const panelKey = props.sessionId
+      const sessionId = panelKey || ''
+      const [stateKey, setStateKey] = React.useState(panelKey)
+      const [quote, setQuote] = React.useState(() => panelStateFor(panelKey).quote)
+      const [quoteSource, setQuoteSource] = React.useState(() => panelStateFor(panelKey).quoteSource)
+      const [thread, setThread] = React.useState(() => panelStateFor(panelKey).thread)
+      const [draft, setDraft] = React.useState(() => panelStateFor(panelKey).draft)
+      const [branchAt, setBranchAt] = React.useState(() => panelStateFor(panelKey).branchAt ?? 0)
       // Where the panel's background currently reaches: the same as branchAt until a
       // follow-up pulls newer turns in, then later than it.
-      const [syncedAt, setSyncedAt] = React.useState(() => panelStateFor(props.sessionId).syncedAt ?? 0)
+      const [syncedAt, setSyncedAt] = React.useState(() => panelStateFor(panelKey).syncedAt ?? 0)
       const [busy, setBusy] = React.useState(false)
       const [error, setError] = React.useState(null)
       const [confirmClear, setConfirmClear] = React.useState(false)
+      const activeRequestRef = React.useRef(null)
+      const parkedPanelRef = React.useRef(null)
+      const draftRef = React.useRef('')
+      draftRef.current = draft
+      // Adjust state while rendering when the slot rebinds to another Session, so old
+      // state can never be written into the new Session's in-memory panel.
+      if (stateKey !== panelKey) {
+        const active = activeRequestRef.current
+        if (active && stateKey) {
+          const restoreQuestion = draft.trim() === ''
+          parkedPanelRef.current = {
+            key: stateKey,
+            thread: withoutEmptyAnswer(thread, active.question, restoreQuestion),
+            draft: restoreQuestion ? active.question : draft,
+          }
+        }
+        setStateKey(panelKey)
+        const saved = panelStateFor(panelKey)
+        setThread(saved.thread)
+        setDraft(saved.draft)
+        setQuote(saved.quote)
+        setQuoteSource(saved.quoteSource)
+        setBranchAt(saved.branchAt ?? 0)
+        setSyncedAt(saved.syncedAt ?? 0)
+        setBusy(false)
+        setError(null)
+        setConfirmClear(false)
+      }
       // Which conversation this panel belongs to: the title of the Session it was
       // opened from, read from the same catalog the sidebar renders.
       const baseTitle = React.useMemo(() => {
@@ -1349,11 +1531,19 @@ window.__ModuleLoader__.load({
           return ''
         }
       }, [sessionId])
-      const abortRef = React.useRef(null)
       const scrollRef = React.useRef(null)
       const threadRef = React.useRef([])
       const seenRequest = React.useRef(0)
       const inputRef = React.useRef(null)
+      const panelKeyRef = React.useRef(panelKey)
+      panelKeyRef.current = panelKey
+      const invalidateActive = React.useCallback(() => {
+        const active = activeRequestRef.current
+        if (!active) return null
+        activeRequestRef.current = null
+        try { active.controller.abort() } catch { /* already aborted */ }
+        return active
+      }, [])
       // The temp-ask box grows with its draft, but only up to a few lines —
       // past that it scrolls so the panel keeps room for the thread.
       const PANEL_INPUT_MAX_HEIGHT = 152
@@ -1368,20 +1558,16 @@ window.__ModuleLoader__.load({
       }
       React.useLayoutEffect(growInput, [draft])
 
-      // Each conversation keeps its own panel: switching away parks the thread and
-      // switching back brings it back. Nothing in this store is persisted.
-      const panelKey = props.sessionId
+      // Rebinding a live panel instance parks the previous stream. The Host sees the
+      // response close and aborts its model call; stale callbacks are ignored by token.
       React.useEffect(() => {
-        if (busy) return
-        const saved = panelStateFor(panelKey)
-        setThread(saved.thread)
-        setDraft(saved.draft)
-        setQuote(saved.quote)
-        setQuoteSource(saved.quoteSource)
-        setBranchAt(saved.branchAt ?? 0)
-        setSyncedAt(saved.syncedAt ?? 0)
-        setError(null)
-      }, [panelKey])
+        const parked = parkedPanelRef.current
+        if (parked) {
+          parkedPanelRef.current = null
+          rememberPanel(parked.key, { thread: parked.thread, draft: parked.draft })
+        }
+        invalidateActive()
+      }, [panelKey, invalidateActive])
 
       React.useEffect(() => {
         rememberPanel(panelKey, { syncedAt })
@@ -1406,15 +1592,24 @@ window.__ModuleLoader__.load({
         rememberPanel(panelKey, { branchAt: openedAt })
       }, [panelKey])
 
-      const stop = React.useCallback(() => {
-        if (abortRef.current) {
-          abortRef.current.abort()
-          abortRef.current = null
-        }
-        // The Host watches the response stream and aborts the model call when
-        // this fetch is closed, so there is no background session left running.
+      const cancelActive = React.useCallback((rollback) => {
+        // Aborting the fetch closes the response; the Host watches that close and
+        // aborts the model call. Detaching the active request first makes every
+        // pending callback from the old request a no-op, even if a new ask starts
+        // immediately afterwards.
+        const active = invalidateActive()
         setBusy(false)
-      }, [])
+        if (active && rollback) {
+          const restoreQuestion = draftRef.current.trim() === ''
+          setDraft((current) => (current.trim() === '' ? active.question : current))
+          rollbackEmptyAnswer(setThread, active.question, restoreQuestion)
+        }
+        return active
+      }, [invalidateActive])
+
+      const stop = React.useCallback(() => {
+        cancelActive(true)
+      }, [cancelActive])
 
       React.useEffect(() => {
         if (!confirmClear) return undefined
@@ -1424,7 +1619,7 @@ window.__ModuleLoader__.load({
 
       const clearThread = () => {
         setConfirmClear(false)
-        stop()
+        cancelActive(false)
         setThread([])
         setError(null)
         setQuote('')
@@ -1439,12 +1634,11 @@ window.__ModuleLoader__.load({
         if (!request || request.nonce === seenRequest.current) return
         // Every Session owns its own temp-ask tab, so a request aimed at another
         // conversation must be left for that conversation's panel.
-        if (request.sessionId && props.sessionId && request.sessionId !== props.sessionId) return
+        if (request.sessionId && request.sessionId !== panelKey) return
         seenRequest.current = request.nonce
         setError(null)
         setQuote(request.quote || '')
         setQuoteSource(request.sourceLabel || '')
-        if (request.sessionId) setSessionId(request.sessionId)
         if (!panelStateFor(panelKey).branchAt) {
           const openedAt = Date.now()
           setBranchAt(openedAt)
@@ -1452,15 +1646,16 @@ window.__ModuleLoader__.load({
           rememberPanel(panelKey, { branchAt: openedAt, syncedAt: openedAt })
         }
         sideAsk.set({ request: null })
-      }, [request])
+      }, [request, panelKey])
 
       React.useEffect(() => () => {
-        if (abortRef.current) abortRef.current.abort()
+        invalidateActive()
         clearMarks('panel')
         // A session switch parks a thread; an explicit tab close discards it.
         // No session or log existed for it in the first place.
-        panelMemory.delete(panelKey)
-      }, [])
+        const key = panelKeyRef.current
+        if (key) panelMemory.delete(key)
+      }, [invalidateActive])
 
       // Follow the newest output only while the reader is already at the bottom:
       // scrolling up to read is not undone by the next streamed chunk.
@@ -1479,7 +1674,7 @@ window.__ModuleLoader__.load({
 
       const send = async () => {
         const question = draft.trim()
-        if (question === '' || busy) return
+        if (question === '' || busy || activeRequestRef.current) return
         setError(null)
         setDraft('')
         const history = threadRef.current.map((row) => ({ role: row.role, text: row.text }))
@@ -1488,7 +1683,9 @@ window.__ModuleLoader__.load({
         setThread((current) => [...current, { role: 'user', text: question }, { role: 'assistant', text: '', reasoning: '' }])
         setBusy(true)
         const controller = new AbortController()
-        abortRef.current = controller
+        const active = { controller, question }
+        activeRequestRef.current = active
+        const isCurrent = () => activeRequestRef.current === active
 
         // Chunks arrive many times a second. Buffer them and flush on a short
         // cadence: a long answer then re-parses its Markdown and re-renders its
@@ -1496,6 +1693,11 @@ window.__ModuleLoader__.load({
         const pending = { text: '', reasoning: '', timer: null, started: false }
         const flush = () => {
           pending.timer = null
+          if (!isCurrent()) {
+            pending.text = ''
+            pending.reasoning = ''
+            return
+          }
           if (pending.text === '' && pending.reasoning === '') return
           const text = pending.text
           const reasoning = pending.reasoning
@@ -1520,7 +1722,7 @@ window.__ModuleLoader__.load({
           pending.timer = null
         }
         const schedule = () => {
-          if (pending.timer !== null) return
+          if (!isCurrent() || pending.timer !== null) return
           // Show the first delta as soon as it arrives; later deltas share the
           // bounded cadence so streaming still feels live without parsing
           // Markdown on every animation frame.
@@ -1532,10 +1734,12 @@ window.__ModuleLoader__.load({
           pending.timer = setTimeout(flush, STREAM_FLUSH_MS)
         }
         const onDelta = (delta) => {
+          if (!isCurrent()) return
           pending.text += delta
           schedule()
         }
         const onReasoning = (delta) => {
+          if (!isCurrent()) return
           pending.reasoning += delta
           schedule()
         }
@@ -1560,33 +1764,29 @@ window.__ModuleLoader__.load({
             onDelta,
             onReasoning,
           })
+          if (!isCurrent()) return
           settle()
           setSyncedAt(Date.now())
         } catch (failure) {
           settle()
-          // Whatever ended it, an assistant bubble that never got any text would sit
-          // there saying "正在思考…" forever — drop it instead.
-          const dropEmpty = () => {
-            setThread((current) => {
-              const next = current.slice()
-              const last = next[next.length - 1]
-              if (last && last.role === 'assistant' && last.text.trim() === '') next.pop()
-              return next
-            })
-          }
-          if (failure?.name === 'AbortError' || controller.signal.aborted) {
-            dropEmpty()
-          } else {
-            // Put the question back so the send button is a one-click retry,
-            // unless the user has already started typing the next question.
-            setDraft((current) => (current.trim() === '' ? question : current))
+          if (!isCurrent()) return
+          const aborted = failure?.name === 'AbortError' || controller.signal.aborted
+          if (!aborted) {
             setError(String(failure?.message ?? failure))
-            dropEmpty()
           }
+          // Retry starts from the same draft unless the user already typed a new
+          // question. A failed ask with no answer text is removed as one turn, so
+          // clicking Send again never duplicates the question in the thread.
+          const restoreQuestion = draftRef.current.trim() === ''
+          setDraft((current) => (current.trim() === '' ? question : current))
+          rollbackEmptyAnswer(setThread, question, restoreQuestion)
         } finally {
-          settle()
-          if (abortRef.current === controller) abortRef.current = null
-          setBusy(false)
+          cancelFlush()
+          if (isCurrent()) {
+            settle()
+            activeRequestRef.current = null
+            setBusy(false)
+          }
         }
       }
 
@@ -1824,10 +2024,10 @@ window.__ModuleLoader__.load({
         let childId = null
         let promptAccepted = false
         try {
-          // Read the images back before forking: a failed read must not leave a
-          // half-built branch behind, and dropping an image silently is worse.
-          const { parts, unreadable } = await promptPartsOf(dialog.content, dialog.text, dialog.loadImage, dialog.sessionId)
-          if (unreadable > 0) throw new Error(formatTemplate(t('edit.imageFailed'), { count: unreadable }))
+          // Read every attachment back before forking: a failed read must not leave
+          // a half-built branch behind, and dropping an attachment silently is worse.
+          const prepared = await preparePromptParts(dialog.content, dialog.text, dialog.loadImage)
+          if (prepared.unreadable > 0) throw new Error(formatTemplate(t('edit.imageFailed'), { count: prepared.unreadable }))
           childId = await ctx.sessions.fork({
             sessionId: dialog.sessionId,
             atSeq: dialog.boundary,
@@ -1837,6 +2037,10 @@ window.__ModuleLoader__.load({
           })
           await ctx.sessions.using(childId, { source: 'controllerOperation' }, async (reference) => {
             await reference.ready
+            // File receipts are scoped to the Session that stages them, so upload
+            // after the fork and submit only receipts issued for this child.
+            const { parts, unreadable } = await promptPartsOf(prepared, childId)
+            if (unreadable > 0) throw new Error(formatTemplate(t('edit.uploadFailed'), { count: unreadable }))
             const result = await reference.binding.session.prompt(parts, 'queue')
             if (result && result.ok === false) throw new Error(result.error?.message ?? 'prompt rejected')
             promptAccepted = true
@@ -2071,10 +2275,25 @@ window.__ModuleLoader__.load({
       const { sessionId, inputActions } = props
       const draft = typeof props.useInput === 'function' ? props.useInput((state) => state.draft) : ''
       const revision = typeof props.useInput === 'function' ? props.useInput((state) => state.draftRev) : 0
+      const quoteRefs = typeof props.useInput === 'function'
+        ? props.useInput((state) => {
+            const occurrences = state?.occurrences
+            if (!Array.isArray(occurrences)) return ''
+            const refs = []
+            for (const occurrence of occurrences) {
+              if (occurrence?.source === QUOTE_SOURCE && typeof occurrence.ref === 'string' && occurrence.ref !== '') {
+                refs.push(occurrence.ref)
+              }
+            }
+            return refs.join('\n')
+          })
+        : ''
       const draftRef = React.useRef('')
       draftRef.current = typeof draft === 'string' ? draft : ''
       const revisionRef = React.useRef(0)
       revisionRef.current = typeof revision === 'number' ? revision : 0
+      const quoteRefsRef = React.useRef('')
+      quoteRefsRef.current = typeof quoteRefs === 'string' ? quoteRefs : ''
       /**
        * Last caret the composer owned, as a draft offset plus the revision it was
        * read at. Selecting transcript text always takes the DOM selection away, so
@@ -2112,6 +2331,7 @@ window.__ModuleLoader__.load({
         const api = {
           sessionId,
           getDraft: () => draftRef.current,
+          getQuoteRefs: () => (quoteRefsRef.current === '' ? [] : quoteRefsRef.current.split('\n')),
           setDraft: (text) => {
             if (typeof inputActions?.setDraft === 'function') inputActions.setDraft(text)
           },
@@ -2142,10 +2362,11 @@ window.__ModuleLoader__.load({
               at = Math.max(0, Math.min(at, end))
               const id = `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
               const payload = quotePayload(text, source, sessionId)
-              putQuote(id, payload)
+              if (!putQuote(id, payload)) return false
               const label = quoteLabel(text)
-              const inserted =
-                input.insertReference(
+              let inserted = false
+              try {
+                inserted = input.insertReference(
                   {
                     source: QUOTE_SOURCE,
                     ref: id,
@@ -2155,6 +2376,10 @@ window.__ModuleLoader__.load({
                   },
                   { start: at, end: at, draftRev: rev },
                 ) === true
+              } catch {
+                inserted = false
+              }
+              if (!inserted) dropQuote(id)
               // The insert moves the caret past the chip; forget the old offset so the
               // next quote appends after this one instead of reusing a stale position.
               if (inserted) caretRef.current = { at: null, rev: -1, sessionId }
@@ -2284,6 +2509,10 @@ window.__ModuleLoader__.load({
 .sm-panelScroll{flex:1;min-height:0;overflow:auto;padding:14px 16px;display:flex;flex-direction:column;gap:14px}
 .sm-bubbleRow{display:flex;justify-content:flex-start}
 .sm-bubbleRowUser{justify-content:flex-end}
+.sm-bubbleRowAnswer{flex-direction:column;align-items:flex-start;gap:3px}
+.sm-answerActions{display:flex;align-items:center;opacity:0;transition:opacity 80ms}
+.sm-bubbleRowAnswer:hover .sm-answerActions,.sm-answerActions:focus-within{opacity:1}
+@media (hover:none){.sm-answerActions{opacity:1}}
 /* Matches the transcript's own user bubble: same colour, radius, padding and type. */
 .sm-bubble{max-width:84%;font-size:var(--dsh-content-font-size,14px);line-height:calc(22px + var(--dsh-content-font-delta,0px));white-space:pre-wrap;word-break:break-word}
 .sm-bubbleUser{padding:10px 16px;border-radius:var(--dsw-radius-xl,18px);background:var(--dsw-specific-bubble,var(--dsw-alias-bg-layer-2,#e8efff))}

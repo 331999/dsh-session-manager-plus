@@ -114,12 +114,16 @@ function makeRegistry(home, state, { live = new Set(), failWith, descendants = n
 function makeContext(service, liveAgents = new Map(), extras = {}) {
   const routes = new Map()
   const cancelCalls = []
+  const listeners = new Map()
   const webServer = { register(route) { routes.set(route.path, route); return () => {} } }
   const ctx = {
     logger: { info() {}, warn() {} },
     webServer,
     inject(_deps, callback) { callback(ctx) },
-    on() { return () => {} },
+    on(name, listener) {
+      listeners.set(name, listener)
+      return () => listeners.delete(name)
+    },
     get(name) {
       if (name === 'webServer') return webServer
       if (name === 'workspaceRegistry') return service
@@ -138,7 +142,7 @@ function makeContext(service, liveAgents = new Map(), extras = {}) {
     },
   }
   apply(ctx)
-  return { routes, cancelCalls }
+  return { routes, cancelCalls, listeners }
 }
 
 async function post(routes, path, body) {
@@ -271,6 +275,25 @@ test('a deleted Session also removes the projection caches of its descendant Ses
   for (const id of [SESSION_A, child]) {
     await assert.rejects(readFile(join(home, 'storages', 'session_projcache', 'sessions', `${id}.json`), 'utf8'))
   }
+})
+
+test('workspace/session-deleted cleans projection caches of every member already gone', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  const child = 'session-66666666-6666-4666-8666-666666666666'
+  await makeSession(home, SESSION_A)
+  await makeSession(home, child)
+  const state = { archived: new Set(), members: new Set([SESSION_A, child]) }
+  const { listeners } = makeContext(makeRegistry(home, state).service)
+  const announce = listeners.get('workspace/session-deleted')
+  assert.equal(typeof announce, 'function')
+
+  // DSH announces the members it already removed even if the root later fails.
+  announce({ sessionIds: [SESSION_A, child] })
+  await waitFor(async () => !(await fileExists(join(home, 'storages', 'session_projcache', 'sessions', `${SESSION_A}.json`)))
+    && !(await fileExists(join(home, 'storages', 'session_projcache', 'sessions', `${child}.json`))))
+  assert.equal(await readFile(join(home, 'sessions', '--D-project-one--', SESSION_A, 'session.v4.jsonl.zstd'), 'utf8'), 'log---D-project-one--')
+  assert.equal(await readFile(join(home, 'sessions', '--D-project-one--', child, 'session.v4.jsonl.zstd'), 'utf8'), 'log---D-project-one--')
 })
 
 test('a corrupt pending-delete ledger is left untouched and loses no queued work', async () => {
@@ -481,7 +504,9 @@ test('side-ask streams live transcript context, drops injected context, skips du
     // unlike the runtime context above.
     { type: 'user/message', seq: 4, time: 4, data: { role: 'user', source: { kind: 'schedule' }, content: [{ type: 'text', text: 'SCHEDULE_REMINDER_TEXT' }] } },
     { type: 'user/message', seq: 5, time: 5, data: { role: 'user', source: { kind: 'agent-message', form: 'relay' }, content: [{ type: 'text', text: 'AGENT_RELAY_TEXT' }] } },
-    { type: 'turn/end', seq: 6, time: 6, data: { turn: 2, reason: { kind: 'completed' } } },
+    { type: 'user/message', seq: 6, time: 6, data: { role: 'user', source: { kind: 'user-question-reply' }, content: [{ type: 'text', text: 'USER_ANSWER_TEXT' }] } },
+    { type: 'user/message', seq: 7, time: 7, data: { role: 'user', source: { kind: 'goal', form: 'notice', summary: 'goal' }, content: [{ type: 'text', text: 'GOAL_CONTEXT_SECRET' }] } },
+    { type: 'turn/end', seq: 8, time: 8, data: { turn: 2, reason: { kind: 'completed' } } },
   ]
   const sessions = {
     get(id) { return id === SESSION_A ? { ownEvents: () => events } : undefined },
@@ -529,6 +554,8 @@ test('side-ask streams live transcript context, drops injected context, skips du
   assert.doesNotMatch(prompt, /INJECTED_RUNTIME_SECRET/u)
   assert.match(prompt, /SCHEDULE_REMINDER_TEXT/u)
   assert.match(prompt, /AGENT_RELAY_TEXT/u)
+  assert.match(prompt, /USER_ANSWER_TEXT/u)
+  assert.doesNotMatch(prompt, /GOAL_CONTEXT_SECRET/u)
   // The quote already sits in the digest; its neighbourhood must not be sent again.
   assert.doesNotMatch(prompt, /含被引用的文字/u)
   assert.match(prompt, /「被选择的那句话」/u)
@@ -586,6 +613,46 @@ test('side-ask streams live transcript context, drops injected context, skips du
   const abortedFrames = aborted.text.trim().split('\n').map((line) => JSON.parse(line))
   assert.deepEqual(abortedFrames.map((frame) => frame.t), ['x', 'e'])
   assert.match(abortedFrames[1].d, /被中止/u)
+})
+
+test('side-ask includes the currently running turn and its completed steps', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  const events = [
+    { type: 'turn/start', seq: 1, data: { turn: 3 } },
+    { type: 'user/message', seq: 2, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'CURRENT_MAIN_QUESTION' }] } },
+    { type: 'assistant/message', seq: 3, data: { turn: 3, step: 1, message: { role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'test' }, content: [{ type: 'text', text: 'COMPLETED_STEP_TEXT' }] } } },
+    { type: 'step/end', seq: 4, data: { turn: 3, step: 1 } },
+    // Still running: no turn/end has been appended yet.
+  ]
+  const sessions = {
+    get(id) { return id === SESSION_A ? { ownEvents: () => events } : undefined },
+    list() { return [] },
+  }
+  let captured
+  const llm = {
+    stream(options) {
+      captured = options
+      return (async function* () {
+        yield { type: 'text-delta', text: 'ok' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const defaultModel = { currentSelection: () => ({ provider: 'fake', model: 'test' }) }
+  const state = { archived: new Set(), members: new Set() }
+  const { routes } = makeContext(makeRegistry(home, state).service, new Map(), { sessions, llm, defaultModel })
+  const response = await post(routes, '/dsh-session-manager/side-ask', {
+    sessionId: SESSION_A,
+    quote: '',
+    quoteSource: '',
+    question: '主对话现在做到哪了？',
+    thread: [],
+  })
+  assert.equal(response.status, 200)
+  const prompt = captured.messages.at(-1).content[0].text
+  assert.match(prompt, /CURRENT_MAIN_QUESTION/u)
+  assert.match(prompt, /COMPLETED_STEP_TEXT/u)
 })
 
 test('request-body failures answer 400 for bad JSON and 413 for an oversized body', async () => {
@@ -888,6 +955,89 @@ test('side-ask follows the session\'s latest model selection over the global def
   assert.equal(captured.provider, 'switched')
   assert.equal(captured.model, 'two')
   assert.equal(captured.reasoningEffort, 'high')
+})
+
+test('side-ask falls back to the session\'s latest request route before the global default', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  const events = [
+    { type: 'request/header', seq: 1, data: { header: { config: { provider: 'first', model: 'one', reasoningEffort: 'low' } } } },
+    { type: 'request/context', seq: 2, data: { provider: 'first', model: 'one' } },
+    { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } },
+    { type: 'request/header', seq: 4, data: { header: { config: { provider: 'actual', model: 'two', reasoningEffort: 'medium' } } } },
+    { type: 'request/context', seq: 5, data: { provider: 'actual', model: 'two' } },
+  ]
+  const sessions = {
+    get(id) { return id === SESSION_A ? { ownEvents: () => events } : undefined },
+    list() { return [] },
+  }
+  let captured
+  const llm = {
+    stream(options) {
+      captured = options
+      return (async function* () {
+        yield { type: 'text-delta', text: 'ok' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const defaultModel = { currentSelection: () => ({ provider: 'global', model: 'default' }) }
+  const state = { archived: new Set(), members: new Set() }
+  const { routes } = makeContext(makeRegistry(home, state).service, new Map(), { sessions, llm, defaultModel })
+  const response = await post(routes, '/dsh-session-manager/side-ask', {
+    sessionId: SESSION_A,
+    question: '继续用哪个模型？',
+    thread: [],
+  })
+  assert.equal(response.status, 200)
+  assert.equal(captured.provider, 'actual')
+  assert.equal(captured.model, 'two')
+  assert.equal(captured.reasoningEffort, 'medium')
+})
+
+test('side-ask does not resurrect a stale reasoning effort when a route returns to defaults', async () => {
+  const home = await makeHome()
+  process.env.DSH_HOME = home
+  const route = (provider, model, reasoningEffort) => ({
+    provider,
+    model,
+    ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+  })
+  const events = [
+    { type: 'request/header', seq: 1, data: { header: { config: route('alpha', 'one', 'high') } } },
+    { type: 'request/context', seq: 2, data: route('alpha', 'one') },
+    { type: 'request/header', seq: 3, data: { header: { config: route('beta', 'two', 'medium') } } },
+    { type: 'request/context', seq: 4, data: route('beta', 'two') },
+    // Returning to alpha with provider defaults appends a header without effort.
+    { type: 'request/header', seq: 5, data: { header: { config: route('alpha', 'one') } } },
+    { type: 'request/context', seq: 6, data: route('alpha', 'one') },
+  ]
+  const sessions = {
+    get(id) { return id === SESSION_A ? { ownEvents: () => events } : undefined },
+    list() { return [] },
+  }
+  let captured
+  const llm = {
+    stream(options) {
+      captured = options
+      return (async function* () {
+        yield { type: 'text-delta', text: 'ok' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const defaultModel = { currentSelection: () => ({ provider: 'global', model: 'default' }) }
+  const state = { archived: new Set(), members: new Set() }
+  const { routes } = makeContext(makeRegistry(home, state).service, new Map(), { sessions, llm, defaultModel })
+  const response = await post(routes, '/dsh-session-manager/side-ask', {
+    sessionId: SESSION_A,
+    question: '现在用哪个配置？',
+    thread: [],
+  })
+  assert.equal(response.status, 200)
+  assert.equal(captured.provider, 'alpha')
+  assert.equal(captured.model, 'one')
+  assert.equal('reasoningEffort' in captured, false)
 })
 
 test('/info stays a minimal health view without local paths or session ids', async () => {

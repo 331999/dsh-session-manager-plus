@@ -234,15 +234,26 @@ function messageText(message) {
  * Classify a message event for background use.
  *
  * User-role events are not all conversation: the Host also injects runtime
- * context, skill catalogs and time snapshots as user messages. Those carry
- * `source.kind` other than `user` and must stay out of the transcript — they
- * are instructions for the main Agent, not things the user said, and their
- * bulk only confuses a side question. Three kinds are genuine conversation:
- * compaction checkpoints (the summary the main model runs on), `schedule`
- * prompts (a user-configured reminder firing) and `agent-message` relays
- * (content another agent addressed to this conversation).
+ * context, skill catalogs, time snapshots and goal continuations as user
+ * messages. Those carry `source.kind` other than `user` and must stay out of
+ * the transcript — they are instructions for the main Agent, not things the
+ * user said, and their bulk only confuses a side question. This allow-list
+ * names the genuine channels instead of trying to enumerate every synthetic
+ * context kind a plugin can inject.
  */
-const CONVERSATION_USER_KINDS = new Set(['user', 'schedule', 'agent-message'])
+const CONVERSATION_USER_KINDS = new Set([
+  'user',
+  'schedule',
+  'agent-message',
+  'team-message',
+  // Answers the user submitted to an ask_user_question call.
+  'user-question-reply',
+  // External user channels (IM / webhook gateways), when composed.
+  'im',
+  'webhook',
+  // A browser retry prompt (usually empty) is still the user's request.
+  'retry',
+])
 
 function conversationMessage(event) {
   if (event?.type !== 'user/message' && event?.type !== 'assistant/message') return undefined
@@ -352,17 +363,12 @@ function surfaceTranscript(session, events, options = {}) {
     : Array.isArray(session?.surface?.nodes) ? session.surface.nodes : null
   const bySeq = new Map()
   for (const event of events) bySeq.set(event.seq, event)
-  // Only completed turns belong in the background: the turn being written right
-  // now is the question itself, and replaying it twice confuses the answer.
-  let closed = Number.POSITIVE_INFINITY
-  let lastEnd = Number.NEGATIVE_INFINITY
-  for (const event of events) {
-    if (event?.type === 'turn/end' && typeof event.seq === 'number') lastEnd = Math.max(lastEnd, event.seq)
-  }
-  if (lastEnd > Number.NEGATIVE_INFINITY) closed = lastEnd
-  const visible = (order === null ? events : order.map((seq) => bySeq.get(seq)).filter(Boolean)).filter(
-    (event) => typeof event?.seq !== 'number' || event.seq <= closed,
-  )
+  // Keep the whole model-visible surface, including a turn that is still
+  // running: its user question and already-completed steps are committed
+  // surface events, and dropping them would make a long-running conversation
+  // look stale to the side question. In-progress text is streamed separately
+  // and only becomes an assistant/message surface node when its step settles.
+  const visible = order === null ? events : order.map((seq) => bySeq.get(seq)).filter(Boolean)
   const rows = []
   for (const event of visible) {
     const classified = conversationMessage(event)
@@ -476,27 +482,62 @@ function normalizeThread(thread) {
 }
 
 /**
- * The route the main conversation last switched to: its latest
- * `model/selection` event (`{ provider, model, reasoningEffort? }`). Undefined
- * when the session never switched — the caller then falls back to the global
- * default, which covers sessions that never recorded a selection.
+ * The route the main conversation should currently use.
+ *
+ * A `model/selection` event is the next-step choice and therefore wins when it
+ * is the newest routing signal. Sessions created before any explicit switch
+ * have no selection event, so fall back to the route recorded by their latest
+ * request (`request/context`, or the `request/header` call config). Treating
+ * such a session as the global default can silently ask the side question with
+ * a different model than the transcript last used. Undefined means the caller
+ * may use the global default.
  */
 function sessionModelSelection(events) {
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index]
-    if (event?.type !== 'model/selection') continue
-    const data = event.data
-    if (!data || typeof data.provider !== 'string' || data.provider === '') continue
-    if (typeof data.model !== 'string' || data.model === '') continue
-    return {
-      provider: data.provider,
-      model: data.model,
-      ...(typeof data.reasoningEffort === 'string' && data.reasoningEffort !== ''
-        ? { reasoningEffort: data.reasoningEffort }
-        : {}),
+    if (event?.type === 'model/selection') {
+      const selection = routeOf(event.data)
+      if (selection) return selection
+      continue
     }
+    if (event?.type === 'request/header') {
+      const selection = routeOf(event.data?.header?.config)
+      if (selection) return selection
+      continue
+    }
+    if (event?.type !== 'request/context') continue
+    const route = routeOf(event.data)
+    if (!route) continue
+    // `request/context` records provider/model but not the reasoning effort.
+    // The header of the same request carries it; reuse it only for that route.
+    if (route.reasoningEffort === undefined) {
+      for (let earlier = index - 1; earlier >= 0; earlier -= 1) {
+        const prior = events[earlier]
+        if (prior?.type !== 'request/header') continue
+        const header = routeOf(prior.data?.header?.config)
+        if (header?.provider !== route.provider || header?.model !== route.model) continue
+        // The nearest matching header describes this route's current call
+        // configuration. If it has no effort, inherit none — an older header for
+        // the same model may carry an effort that was explicitly cleared.
+        if (header.reasoningEffort !== undefined) route.reasoningEffort = header.reasoningEffort
+        break
+      }
+    }
+    return route
   }
   return undefined
+}
+
+function routeOf(value) {
+  if (!value || typeof value.provider !== 'string' || value.provider === '') return undefined
+  if (typeof value.model !== 'string' || value.model === '') return undefined
+  return {
+    provider: value.provider,
+    model: value.model,
+    ...(typeof value.reasoningEffort === 'string' && value.reasoningEffort !== ''
+      ? { reasoningEffort: value.reasoningEffort }
+      : {}),
+  }
 }
 
 export function apply(ctx) {
@@ -608,6 +649,38 @@ export function apply(ctx) {
     const RECOVERY_MARKER = 'RECOVERY.txt'
     const deleting = new Set()
     let pendingDeleteQueue = Promise.resolve()
+    const cacheSweepTimers = new Set()
+
+    disposers.push(() => {
+      for (const timer of cacheSweepTimers) clearTimeout(timer)
+      cacheSweepTimers.clear()
+    })
+
+    /**
+     * DSH announces every member that is definitely gone from persistence, even
+     * when a multi-member deletion fails after removing descendants. Clean their
+     * projection caches from that announcement instead of only from a successful
+     * return value. A live Session's cache is also flushed asynchronously on
+     * `session/disposed`, so re-check briefly after the announcement.
+     */
+    const cleanAnnouncedSessionCaches = (sessionIds) => {
+      const home = harnessHome()
+      const ids = [...new Set((Array.isArray(sessionIds) ? sessionIds : []).filter(validSessionId))]
+      for (const id of ids) {
+        void removeProjectionCache(home, id)
+        for (const delay of [250, 1250]) {
+          const timer = setTimeout(() => {
+            cacheSweepTimers.delete(timer)
+            void removeProjectionCache(home, id)
+          }, delay)
+          if (typeof timer.unref === 'function') timer.unref()
+          cacheSweepTimers.add(timer)
+        }
+      }
+    }
+    disposers.push(ctx.on('workspace/session-deleted', (request) => {
+      cleanAnnouncedSessionCaches(request?.sessionIds)
+    }))
 
     async function readPendingDeletes(home) {
       let text
